@@ -139,8 +139,8 @@ Windows 11, 1 January 2027. `jarvis/questions.txt` now holds 218 requests from b
 | Model | Before, all its requests | After, mostly the ones that failed |
 | --- | --- | --- |
 | openai/gpt-oss-120b (used first) | 20 of 21 | 8 of 9 |
-| qwen/qwen3.8-27b | 9 of 21 | QWEN |
-| openai/gpt-oss-20b | 9 of 20 | B20 |
+| qwen/qwen3.8-27b | 9 of 21 | 17 of 18 |
+| openai/gpt-oss-20b | 9 of 20 | 14 of 17, and one miss was a fair answer that the list was too strict about |
 
 - What the measurement found: Qwen was never told the form of a step, so every request that needed one failed. English questions were answered in Tamil. Sums were looked up online. A song title that is an ordinary Tamil word was not seen as a title, which the PC part now reads by itself. Median answer time was 0.4 to 0.9 s.
 - Known miss: gpt-oss-20b lowered the volume for "வால்யூம் ரொம்ப கம்மியா இருக்கு" (it is too low). It is used only when the first model is busy.
