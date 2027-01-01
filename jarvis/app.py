@@ -17,7 +17,7 @@ import webview
 import win32gui
 
 from jarvis import providers, routing
-from jarvis import windows_control, shared, google_mcp, handsfree, speech_turn, teams, handoff, brain, skills, browser_tabs, fast_server
+from jarvis import windows_control, shared, google_mcp, handsfree, speech_turn, teams, handoff, brain, skills, browser_tabs, fast_server, quick, web
 from jarvis.ocr import read_preview
 from jarvis.workspace import TEXT, extract, read_text, safe_path, save_text
 
@@ -69,6 +69,7 @@ class Assistant:
         self._chat_lock = threading.Lock()
         self._chat_epoch = 0
         self._vision_retry = 0.0
+        self._sources = []
         self._overlay = None
         self._normal_bounds = None
         self._hotkey_stop = threading.Event()
@@ -137,6 +138,17 @@ class Assistant:
         except OSError:
             return None
 
+    def update_ready(self):
+        """Whether a newer Jarvis is installed than the one that runs."""
+        return (build := self._installed_build()) is not None and build != self._build
+
+    def watch_reopen(self, event):
+        """Opening the app again while an update waits starts the new one. Else the old one would only come to the front."""
+        import win32event
+        while not self._hotkey_stop.is_set():
+            if win32event.WaitForSingleObject(event, 1000) == 0 and self.update_ready():
+                return self.restart()
+
     def restart(self):
         self._restarting = True
         self.exit_jarvis()
@@ -155,7 +167,7 @@ class Assistant:
             "cpu": psutil.cpu_percent(0.02),
             "engine": engine_executable() is not None,
             "brain": self._brain_ready(),
-            "update": (build := self._installed_build()) is not None and build != self._build,
+            "update": self.update_ready(),
             "voiceCloud": self.voice_cloud(),
             "profiles": [
                 {"id": p["id"], "name": p["name"]} for p in providers.CATALOG.values()
@@ -306,6 +318,9 @@ class Assistant:
             self._chat_lock.release()
         if not found:
             return None
+        # A model likes to answer from memory, which ends long before today. A question back to the person stays.
+        if not found["steps"] and web.timely(text) and not found["reply"].rstrip().endswith("?"):
+            found = {**found, "steps": [{"do": "look_up", "target": text, "value": ""}]}
         thought = time.monotonic() - started
         with self._lock:
             if epoch != self._chat_epoch:
@@ -315,7 +330,9 @@ class Assistant:
             confirm=lambda title, message: self._window.create_confirmation_dialog(title, message),
         )
         results = " ".join(step["text"] for step in done)
-        answer = "\n".join(filter(None, [found["reply"], results]))
+        # "Let me check." says nothing more once the answer is there.
+        checked = bool(done) and all(step["do"] == "look_up" and step["ok"] for step in done)
+        answer = "\n".join(filter(None, ["" if checked else found["reply"], results]))
         with self._lock:
             if epoch == self._chat_epoch:
                 self._turns = [*self._turns, {"role": "user", "content": text}, {"role": "assistant", "content": answer}][-12:]
@@ -323,7 +340,43 @@ class Assistant:
         self._event("Jarvis plan", f"{thought:.2f}s thinking · " + (
             ", ".join(f"{step['do']} {'ok' if step['ok'] else 'failed'} {step['ms']} ms" for step in done) or "answered"))
         return {"text": answer, "reply": found["reply"], "steps": done, "route": "Groq", "model": used,
-                "thought": round(thought, 2), "spoken": results if done else found["spoken"]}
+                "thought": round(thought, 2), "spoken": " ".join(step.get("spoken") or step["text"] for step in done) if done else found["spoken"]}
+
+    def look_up(self, words, question):
+        """Search the public feeds and answer from them. The answer carries the pages it came from."""
+        if not words:
+            raise skills.Failed("Tell me what to look up.")
+        started = time.monotonic()
+        try:
+            rows = web.find(words)
+        except web.Offline:
+            raise skills.Failed("I could not reach the search service. Check the internet connection.") from None
+        if not rows:
+            raise skills.Failed("I found nothing about that. Try other words.")
+        found_in = time.monotonic() - started
+        _, model, url = self._profile("groq")
+        try:
+            said, _ = brain.from_results(question, words, rows, model, url, providers.get_key("groq", url))
+        except ValueError:
+            said = None
+        self._event("Looked up online", f"{len(rows)} results in {found_in:.1f}s · {time.monotonic() - started:.1f}s in all")
+        if said:
+            # The model's numbers can be wrong, so only rows that exist count.
+            used = [rows[n - 1] for n in dict.fromkeys(said["used"]) if 1 <= n <= len(rows)] or rows[:3]
+        else:
+            used = rows[:4]
+            said = {"reply": "I could not sum these up, but this is what I found:\n" + "\n".join("• " + row["title"] for row in used),
+                    "spoken": "This is what I found. " + ". ".join(row["title"] for row in used[:2])}
+        sources = [{key: row[key] for key in ("title", "url", "site", "when")} for row in used]
+        with self._lock:
+            self._sources = [*self._sources, *(row["url"] for row in sources)][-200:]
+        return {"text": said["reply"], "spoken": said["spoken"], "sources": sources}
+
+    def open_source(self, url):
+        """Open a page that an answer in this session came from."""
+        if url not in self._sources:
+            raise ValueError("Ask again to open this page.")
+        quick.browse(url)
 
     def fast_plan(self, text):
         """The steps of a request typed in the desktop assistant, or None when that assistant should do it itself."""
@@ -1259,7 +1312,11 @@ try {
 def main():
     import win32api, win32event
     instance = win32event.CreateMutex(None, False, r"Local\AJJarvisDashboard")
-    if win32api.GetLastError() == 183:
+    running = win32api.GetLastError() == 183
+    reopened = win32event.CreateEvent(None, False, False, r"Local\AJJarvisReopened")
+    if running:
+        if "--background" not in sys.argv:
+            win32event.SetEvent(reopened)
         # A background listener already owns the shortcut and microphone.
         import win32process
         def restore(hwnd, _):
@@ -1306,6 +1363,7 @@ def main():
     api._window.events.closed += api.stop_wake
     api._window.events.closed += api._hotkey_stop.set
     skills.warm_apps()
+    threading.Thread(target=api.watch_reopen, args=(reopened,), name="reopen", daemon=True).start()
     door = None
     try:
         door = fast_server.FastServer(DATA / "fast.json", api.fast_plan, api.fast_step)

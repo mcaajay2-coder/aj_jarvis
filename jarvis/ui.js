@@ -306,7 +306,7 @@ const IDEAS = [
   ["Play a song", "Play பேசாமலே song on YouTube"], ["Dark mode", "Switch Windows to dark mode"],
   ["Open Teams", "open Teams"], ["Message someone", null, "Open Teams, go to [full name] chat and send [message]"],
   ["Search the web", null, "Search Google for "], ["Display settings", "Open display settings"],
-  ["PC status", "system status"],
+  ["Latest news", "What is the latest news in India?"], ["PC status", "system status"],
 ];
 function home() {
   const box = make("div", "", "agent");
@@ -364,7 +364,7 @@ function home() {
   by("messages").scrollTop = by("messages").scrollHeight;
   by("prompt").value = draft;
   by("route").textContent = state.brain
-    ? "Windows first, then Groq in one call"
+    ? "Windows first, then Groq and web search"
     : state.automatic
       ? "Windows commands only. Add a Groq key in Models for full conversation."
       : state.model
@@ -403,11 +403,25 @@ function home() {
 }
 function drawMsg(m) {
   const item = make("div", "", m.user ? "msg human" : m.error ? "msg failed" : "msg");
-  const said = m.steps?.length ? m.reply : m.text;
+  // An answer from the web is the message itself. Only real actions are listed with a tick.
+  const facts = (m.steps || []).filter((step) => step.do === "look_up" && step.ok);
+  const acts = (m.steps || []).filter((step) => !facts.includes(step));
+  const said = facts.length ? [acts.length ? m.reply : "", ...facts.map((step) => step.text)].filter(Boolean).join("\n")
+    : acts.length ? m.reply : m.text;
   if (said) item.append(make("div", said, "said"));
-  if (m.steps?.length) {
+  const sources = facts.flatMap((step) => step.sources || []);
+  if (sources.length) {
+    const row = make("div", "", "sources");
+    for (const page of sources) {
+      const link = act(page.site, () => api.open_source(page.url), "quiet");
+      link.title = page.title + (page.when ? " · " + page.when : "");
+      row.append(link);
+    }
+    item.append(row);
+  }
+  if (acts.length) {
     const list = make("ol", "", "steps");
-    for (const step of m.steps) {
+    for (const step of acts) {
       const row = make("li", "", step.ok ? "ok" : "no");
       row.append(make("span", step.text), make("small", step.ms >= 1000 ? (step.ms / 1000).toFixed(1) + " s" : step.ms + " ms"));
       list.append(row);
@@ -1085,6 +1099,10 @@ window.addEventListener("pywebviewready", () => {
   api = window.pywebview.api;
   setupCompact();
   bind("update", () => api.restart());
+  // An update can arrive while one page stays open for hours.
+  setInterval(async () => {
+    try { by("update").hidden = !(await api.update_ready()); } catch {}
+  }, 15000);
   nav();
   clock();
   setInterval(clock, 30000);

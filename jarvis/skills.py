@@ -39,7 +39,8 @@ SKILLS = {
     "close_tabs": "browser tabs, never close_app. target: current, all, others, or words of the tab title such as youtube; value: browser name if the user named one",
     "switch_tab": "target: tab number, next, previous, last, or words of the title; value: browser name if named",
     "open_site": "target: site name or domain the user said",
-    "web_search": "target: words to find; value: site name, or empty for Google",
+    "look_up": "finds current facts and news online and answers here. target: English search words with full names, and the year if it helps",
+    "web_search": "opens a results page in the browser, only when the user asks for a browser, Google or a site. target: words to find; value: site name, or empty for Google",
     "play_youtube": "target: song or video to find and play in the browser",
     "theme": "target: dark or light",
     "settings": "target: one of " + ", ".join(PAGES),
@@ -65,7 +66,7 @@ DONE = {
 }
 TITLES = {
     "open_app": "Open {0}", "close_app": "Close {0}", "close_tabs": "Close tabs: {0}", "switch_tab": "Go to tab: {0}",
-    "open_site": "Open {0}", "web_search": "Search for {0}", "play_youtube": "Play {0} on YouTube", "theme": "Turn on {0} mode",
+    "open_site": "Open {0}", "look_up": "Look up {0}", "web_search": "Search for {0}", "play_youtube": "Play {0} on YouTube", "theme": "Turn on {0} mode",
     "settings": "Open {0} settings", "volume": "Volume {0}", "brightness": "Brightness {0}", "media": "Media: {0}",
     "window": "Window: {0}", "folder": "Open {0}", "lock_screen": "Lock Windows", "screenshot": "Open the snipping bar",
     "system_info": "Read {0}", "teams_message": "Send a Teams message to {0}", "create_note": "Create the note {0}",
@@ -247,7 +248,7 @@ def settings(name):
 
 
 def run(step, *, said, workspace, confirm, app):
-    """Carry out one planned step and return what happened. ``app`` supplies notes, status and the desktop engine."""
+    """Carry out one planned step and return what happened, as a sentence or as a dict with ``text``. ``app`` supplies notes, status and the desktop engine."""
     do, target, value = step["do"], step["target"].strip(), step["value"].strip()
     if do == "open_app":
         if _site(target) in {"youtube", "gmail"}:
@@ -267,6 +268,8 @@ def run(step, *, said, workspace, confirm, app):
         return text
     if do == "open_site":
         return open_site(target, said)
+    if do == "look_up":
+        return app.look_up(target, said)
     if do == "web_search":
         return web_search(target, value)
     if do == "play_youtube":
@@ -316,15 +319,17 @@ def run_all(steps, **context):
     """Run the steps in order. A failed step ends the plan, since later ones may depend on it."""
     done = []
     for step in steps:
-        started = time.monotonic()
+        started, more = time.monotonic(), {}
         try:
             text = run(step, **context) or "Done."
+            if isinstance(text, dict):
+                more, text = text, text["text"]
             ok = bool(re.match(DONE.get(step["do"], ""), text))
         except (Failed, ValueError) as error:
             text, ok = str(error), False
         except (OSError, win32gui.error, win32api.error):
             text, ok = f"Windows refused: {step['do'].replace('_', ' ')}.", False
-        done.append({"do": step["do"], "ok": ok, "text": text, "ms": round(1000 * (time.monotonic() - started))})
+        done.append({**more, "do": step["do"], "ok": ok, "text": text, "ms": round(1000 * (time.monotonic() - started))})
         if not ok:
             break
     return done

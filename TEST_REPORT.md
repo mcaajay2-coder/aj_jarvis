@@ -1,5 +1,11 @@
 # AJ JARVIS verification
 
+## Answers from the web
+
+All 69 dashboard tests passed. New ones cover the answer and its sources, a look-up when the model answers a dated question from memory, a restart into a waiting update, headlines, no connection, a busy model, and pages that contain instructions. The first live question in the installed app took 28.6 seconds and found no date: some IPv6 addresses of Bing did not answer (9 of 39 connections; none of 39 on IPv4), and only headlines were read. Jarvis now tries IPv4 first, limits each connection to a second and reads the best pages. Six real searches without a model then took 2.7 to 4.6 seconds, one run each, while the tests ran beside them. The same question in the installed app then gave the right date and city with two sources in 5.6 seconds, in one run. Tamil answers, voice and other questions were not run with the model.
+
+The setup steps in the README were run in a fresh clone from GitHub, with an existing 7z.exe given by path: setup and packaging both finished. The app built there was not opened, and the `winget` installs were not run.
+
 ## Browser tabs and the floating assistant's fast path
 
 All 57 dashboard tests and 13 new bridge tests passed, with 545 neighbouring bridge tests (3 skipped). The patched engine session also ran under the bundled Python with a stand-in Jarvis: a two-step request finished with no desktop model call, and Dry run and confirm-every-step never reached Jarvis. Reading six real Chrome tabs took 0.86 seconds in one run. No real tab was closed and no real floating-assistant request was run.

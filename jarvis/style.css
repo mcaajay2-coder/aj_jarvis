@@ -94,6 +94,8 @@ label.row { display: flex; }
 .msg.failed { color: var(--bad); }
 .tail { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
 .tail button { padding: 3px 8px; font-size: 12px; }
+.sources { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 2px; }
+.sources button { padding: 3px 11px; font-size: 12px; border: 1px solid var(--edge); border-radius: 12px; }
 .steps { list-style: none; margin: 8px 0 4px; padding: 0; border: 1px solid var(--edge); border-radius: 12px; background: var(--panel); }
 .steps li { display: flex; align-items: baseline; gap: 10px; padding: 9px 14px; font-size: 14px; }
 .steps li + li { border-top: 1px solid var(--edge); }
