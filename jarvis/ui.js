@@ -134,6 +134,17 @@ function setupCompact() {
     if (section !== "Assistant") await show("Assistant");
     by("prompt")?.focus();
   });
+  // With Hey Jarvis on, the window goes away after a minute without a word, key or mouse move. A full window that is in use stays.
+  let used = Date.now();
+  const use = () => {used = Date.now()};
+  for (const name of ["pointermove", "pointerdown", "keydown", "wheel", "focus"]) window.addEventListener(name, use, {passive: true});
+  setInterval(async () => {
+    const busy = !["idle", "error"].includes(phase) || pending || talking || by("dialog").open || by("prompt")?.value.trim();
+    if (busy) return use();
+    if (Date.now() - used < 60000 || (!compact && document.hasFocus())) return;
+    use();
+    await api.rest().catch(() => {});
+  }, 2000);
   bind("floatMode", () => switchView(!compact));
   bind("tuck", () => api.hide_compact());
   for (const [label, name] of [
@@ -944,7 +955,7 @@ async function historyPage() {
   if (!rows.length)
     list.append(make("p", "Your first action will appear here."));
 }
-let runningVoice = false, wakeStatus = "Off", syncTimer;
+let runningVoice = false, wakeStatus = "Off", syncTimer, voiceTrouble = 0, calm;
 function voiceStatus(text) {
   wakeStatus = text;
   if (by("wakeStatus")) by("wakeStatus").textContent = text;
@@ -977,9 +988,14 @@ async function listenLoop() {
         }
         break;
       }
-      if (event === "READY") {voiceStatus("Hey Jarvis · On"); setPhase("idle"); continue}
+      if (event === "READY") {clearTimeout(calm); calm = setTimeout(() => {voiceTrouble = 0}, 30000); voiceStatus("Hey Jarvis · On"); setPhase("idle"); continue}
+      if (event.startsWith("NEAR ")) {
+        if (by("wakeNear")) by("wakeNear").textContent = `I heard something like “Hey Jarvis”, but only ${event.slice(5)}% sure. Say it a little slower or closer.`;
+        continue;
+      }
       if (event === "WAKE") {
         unclear = 0;
+        if (by("wakeNear")) by("wakeNear").textContent = "I heard you.";
         if (talking) continue;
         setPhase("wake");
         if (!by("dialog").open) await window.revealJarvis();
@@ -1022,23 +1038,30 @@ async function listenLoop() {
       }
     }
   } catch (err) {
-    notify(err.message || String(err));
+    clearTimeout(calm);
+    if (!voiceTrouble) notify(err.message || String(err));
     voiceStatus("Mic error");
     setPhase("error");
     await api.stop_wake();
   } finally {
     runningVoice = false;
     if (wakeStatus !== "Mic error") {voiceStatus("Off"); setPhase("idle")}
+    else {
+      // A headset that was unplugged or a PC that woke up ends the listener. Try again, at first soon and then once a minute.
+      setTimeout(async () => {
+        if (!runningVoice && await api.hands_free_enabled()) listenLoop();
+      }, Math.min(60000, 3000 * 2 ** voiceTrouble++));
+    }
   }
 }
 async function voicePage() {
   layout("Voice", "Speak naturally after the wake phrase.",
     `<div class="box form"><h2>Hey Jarvis</h2>
-    <p>Say “Hey Jarvis”, wait for “Yes?”, then ask a question. Speak again after my reply. I pause after 10 seconds of silence or when you say “Stop listening”. Try “Play a song on YouTube” or “Switch to dark mode”. Anyone nearby can trigger voice commands.</p>
-    <p>Windows listens locally. Recognized questions can go to your selected AI provider. Jarvis speaks replies aloud. Closing the window minimizes it while this mode is on.</p>
+    <p>Say “Hey Jarvis” or “Hello Jarvis”, wait for “Yes?”, then ask a question. Speak again after my reply. I pause after 10 seconds of silence or when you say “Stop listening”. Try “Play a song on YouTube” or “Switch to dark mode”. Anyone nearby can trigger voice commands.</p>
+    <p>Windows listens locally. Recognized questions can go to your selected AI provider. Jarvis speaks replies aloud. Jarvis then stays out of sight: the window opens when you call and goes away after a minute without a word. Closing it does the same. Quit Jarvis ends it.</p>
     <label class="row"><input type="checkbox" id="cloudSpeech">Tamil &amp; English · Groq Whisper</label>
     <p>When enabled, speech after the wake phrase and follow-up audio go to Groq. Wake detection stays local. Turn this off for local English recognition.</p>
-    <strong id="wakeStatus"></strong>
+    <strong id="wakeStatus"></strong><p id="wakeNear" class="note" role="status">To test it, say “Hey Jarvis” now. I show here when I hear something like it.</p>
     <div class="row"><button id="enableVoice" class="primary">Enable at sign-in</button><button id="stopWake">Disable &amp; stop</button><button id="quitApp">Quit Jarvis</button></div></div>
     <div class="box form"><h2>Voice output</h2><p id="tamilVoice" role="status">Checking the Tamil voice…</p><div class="row"><button id="sample">Test voice</button><button id="getTamil" hidden>Add Tamil voice</button><button id="mute">Stop voice</button></div></div>`);
   const control = by("cloudSpeech");

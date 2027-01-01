@@ -242,3 +242,21 @@ ai | turn off the tv | answer
 ai | what is the speed of light | answer
 ai | increase the font size | settings:.*
 ai | close the deal | answer
+
+# Names by their sound, and prompts for another AI. As the speech model wrote them.
+pc | பிரைட்னஸ் கம்மி பண்ணு | brightness:down
+pc | Prightness கம்மி பண்ணு | brightness:down
+pc | brightness-ஐ குறை | brightness:down
+pc | Screen shot எடு | screenshot:
+pc | Bluetooth off பண்ணு | radio:bluetooth off
+pc | Dark mode போட்டுட்டு volume 30 வை | theme:dark + volume:30
+pc | Powerpoint install ஆகி இருக்கா. | installed:powerpoint
+ai | Glat open பண்ணி ஒரு Batman wallpaper create பண்ணுறதுக்கு ஒரு prompt போடு. | ask_ai:claude
+ai | கிளாட் ஓப்பன் பண்ணி ஒரு பேட்மேன் வால்பேப்பர் கிரியேட் பண்ணுறதுக்கு ஒரு ப்ராம்ப்ட் போடு | ask_ai:claude
+ai | Open Claude and put a prompt to create a Batman wallpaper | ask_ai:claude
+ai | ChatGPT open பண்ணி இந்த வாரு சாப்பாடு பிலான்ட் கேளு. | ask_ai:chatgpt
+ai | ask cloud to write a leave letter for two days | ask_ai:claude
+ai | கோபைலட்ட ஓப்பன் பண்ணி ஒரு birthday invitation எழுத சொல்லு | ask_ai:copilot
+ai | batman wallpaper-க்கு ஒரு நல்ல prompt எழுதி கொடு | answer in Tamil
+ai | close cloud | close_app:claude
+ai | கிளாட் ஓப்பன் பண்ணு, அப்புறம் WhatsApp-உம் ஓப்பன் பண்ணு | open_app:claude + open_app:whatsapp

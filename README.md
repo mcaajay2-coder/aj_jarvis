@@ -4,7 +4,7 @@ AJ JARVIS is Ajay's personal Windows assistant. After [setup](#setup), open **St
 
 ## Setup
 
-You need 64-bit Windows 11, an internet connection and about 3 GB of free disk space. The app itself is not in this repository, so build it once on each PC.
+You need 64-bit Windows 11, an internet connection and about 3.5 GB of free disk space. The app itself is not in this repository, so build it once on each PC.
 
 1. **Install the tools.** Open PowerShell and run these lines. Then close PowerShell and open it again.
 
@@ -21,7 +21,7 @@ You need 64-bit Windows 11, an internet connection and about 3 GB of free disk s
    cd aj_jarvis
    ```
 
-3. **Install the parts.** This sets up Python 3.12 in the project folder and downloads the desktop engine (about 110 MB).
+3. **Install the parts.** This sets up Python 3.12 in the project folder and downloads the desktop engine (about 110 MB) and the Hey Jarvis model (4 MB).
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File scripts\setup-jarvis.ps1
@@ -35,7 +35,7 @@ You need 64-bit Windows 11, an internet connection and about 3 GB of free disk s
 
 5. **Start it.** Double-click **Start AJ JARVIS.cmd** in the project folder.
 6. **Add a Groq key.** Create one in the [Groq console](https://console.groq.com/keys). In Jarvis, open **Models**, check that **Automatic routing** is on, select **Groq reasoning**, paste the key and choose **Save route**. Windows commands such as `open Notepad` work without a key.
-7. **Turn on voice (optional).** Open **Voice**. Select **Tamil & English · Groq Whisper** if you speak Tamil, then choose **Enable at sign-in**. Say **Hey Jarvis**, wait for **Yes?**, then speak.
+7. **Turn on voice (optional).** Open **Voice**. Select **Tamil & English · Groq Whisper** if you speak Tamil, then choose **Enable at sign-in**. Say **Hey Jarvis** or **Hello Jarvis**, wait for **Yes?**, then speak.
 8. **Turn on the floating assistant (optional).** It clicks and types inside apps. In **Models**, select **OpenRouter vision**, add an [OpenRouter key](https://openrouter.ai/keys) and choose **Save route**. Then choose **Desktop → Start desktop** and press **Ctrl + Alt + O**.
 
 To check the setup, type `system status` on the **Talk** page.
@@ -58,7 +58,7 @@ Try **Open Chrome and search YouTube for Python** or **YouTube la Python search 
 
 Use **Alt + Space** or Assistant. Try **open Gmail**, **GitHub la Python search pannu**, **open WiFi settings**, **battery level**, **disk space**, **open Task Manager**, or **search YouTube for Python loops and play the first video**. Playback uses the first standard video in a public search. Signed-in results may differ. Ads, browser playback settings and sign-in requirements still apply.
 
-In **Voice**, choose **Enable at sign-in**. Say **Hey Jarvis**, wait for **Yes?**, then speak. After each reply, ask another question or give a Windows command without repeating the wake phrase. Pause for ten seconds, say **Stop listening** or **போதும்**, or click **End conversation** to return to wake-only mode. **Skip reply** stops speech so you can speak again. Windows recognition uses the installed language. Enable **Tamil & English · Groq Whisper** in Voice for multilingual transcription. This sends speech after wake and each follow-up to Groq. The installed voice reads English, with Tamil text on screen for Tamil answers. Anyone within hearing distance can trigger it. Close minimizes while listening is enabled. **Quit Jarvis** ends this session. **Disable & stop** also removes future automatic starts.
+In **Voice**, choose **Enable at sign-in**. Say **Hey Jarvis**, wait for **Yes?**, then speak. After each reply, ask another question or give a Windows command without repeating the wake phrase. Pause for ten seconds, say **Stop listening** or **போதும்**, or click **End conversation** to return to wake-only mode. **Skip reply** stops speech so you can speak again. Windows recognition uses the installed language. Enable **Tamil & English · Groq Whisper** in Voice for multilingual transcription. This sends speech after wake and each follow-up to Groq. The installed voice reads English, with Tamil text on screen for Tamil answers. Anyone within hearing distance can trigger it. Close minimizes while listening is enabled. **Quit Jarvis** ends this session. **Disable & stop** also removes future automatic starts. Groq's free plan takes about 100 clips a day for each of its two speech models. Mixed speech works, such as “Claude open பண்ணி Batman wallpaper-க்கு ஒரு prompt போடு”, which puts the written prompt into Claude for you to send.
 
 In **Apps**, use **Connect Gmail** and **Connect Drive** separately. In your Google Cloud project, configure OAuth consent and a Desktop app client, enable the corresponding Workspace APIs and MCP services, and choose the downloaded Desktop OAuth JSON in Jarvis. Use your account as a test user when required. Never paste secrets into chat. See [Google's MCP guide](https://developers.google.com/workspace/guides/mcp-server-tools). Try **gmail updates** or **recent drive files** after sign-in. The Apps page refreshes every five minutes while open. Disconnect locally and revoke the app in Google Account permissions to remove remote grants.
 
@@ -105,7 +105,7 @@ Say or type `close this tab`, `close the tabs`, `close YouTube tabs` or `go to t
 
 In Act mode, the floating assistant (Ctrl + Alt + O) first offers a new request to Jarvis. If the Windows skills above can do it, no desktop model runs. Otherwise it works on the screen as before. Private, Background, Dry run, Guide and confirm-every-step sessions skip Jarvis, and so do follow-ups to the desktop model and requests with a password. This needs Jarvis running and a Groq key. Use **Desktop → Restart assistant** after an update.
 
-Press **Talk** or say “Hey Jarvis” to speak. For Tamil and natural speech, turn on **Tamil + English** on the Talk page. Closing the window while Hey Jarvis is on only minimizes it. Use **Voice → Quit Jarvis** to exit. After an update, **Restart to update** appears at the top within 15 seconds. Opening AJ JARVIS again also starts the new version.
+Press **Talk** or say “Hey Jarvis” to speak. For Tamil and natural speech, turn on **Tamil + English** on the Talk page. With Hey Jarvis on, Jarvis stays out of sight and out of the taskbar. **Hey Jarvis** or **Hello Jarvis** opens the window, and it goes away after a minute without a word, key or mouse move. Closing it does the same. A full window that you are working in stays. **Alt + Space** or opening AJ JARVIS also brings it back. Something has to listen for the phrase, so the program itself keeps running until you choose **Voice → Quit Jarvis**. After an update, **Restart to update** appears at the top within 15 seconds. Opening AJ JARVIS again also starts the new version.
 
 To send one Teams message without a model, type `open Teams, go to [full name] chat and send [message]`, `send [message] to [full name] on Teams` or `teams la [name] ku [message] anuppu`. Jarvis shows the recipient and message and asks first. It then opens the chat with that exact name from your chat list, types the message, reads it back and presses Send. It stops without sending when the name is missing or matches several chats, when the box holds a draft, or when you move to another app.
 
@@ -848,3 +848,7 @@ If you use the agent, please also cite the openJiuwen paper:
 Apache-2.0. See [LICENSE](LICENSE).
 
 openSkydive is an independent project and is not affiliated with OpenAI.
+
+## Hey Jarvis model
+
+The wake phrase is recognized on your PC by the “hey jarvis” model of [openWakeWord](https://github.com/dscripka/openWakeWord) together with Windows speech. The model's licence is [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/): personal, non-commercial use. Setup downloads it, and it is not part of this repository. Do not sell an app that contains it. If Jarvis does not hear you, open **Voice** and say the phrase. The page shows when it heard something like it and how sure it was.

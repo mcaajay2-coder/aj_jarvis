@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
-from jarvis import providers
+from jarvis import providers, skills
 from jarvis.app import Assistant
 from jarvis.web import _public as web_public  # setUp puts a guard in its place
 from jarvis.workspace import safe_path
@@ -47,6 +47,60 @@ class JarvisTest(unittest.TestCase):
             self.assertEqual(self.app.voice_event("sleep"), "READY")
             self.assertEqual(proc.stdin.getvalue(), b"AGAIN\nSLEEP\n")
             self.app.stop_wake()
+
+    def test_wake_needs_a_high_score_or_two_opinions(self):
+        from jarvis import handsfree
+        class Scores:
+            def reset(self):
+                pass
+            def score(self, block):
+                return float(block)
+        for scores, windows, woken, asked in (([0, .1, .9], False, True, 0), ([0, .03, .2] + [0] * 12, True, True, 1),
+                                              ([0, .03, .2] + [0] * 12, False, False, 1), ([0, .01] * 20, True, False, 0)):
+            agrees, near = Mock(return_value=windows), Mock()
+            sound = [str(score).encode() for score in scores]
+            self.assertEqual(handsfree.wait_wake(sound, Scores(), agrees, near), woken, scores)
+            self.assertEqual(agrees.call_count, asked)
+            self.assertEqual(near.call_count, int(asked == 1 and not woken))
+
+    def test_an_unsure_phrase_is_logged_without_words(self):
+        import io
+        self.app._set("hands-free", True)
+        with patch("jarvis.handsfree.start") as start:
+            start.return_value.stdout = io.BytesIO(b"READY\nNEAR 31\nNEAR 32\n")
+            self.assertEqual([self.app.voice_event() for _ in range(3)], ["READY", "NEAR 31", "NEAR 32"])
+            self.assertTrue(self.app._waiting)
+            self.app.stop_wake()
+        with self.app._connect() as db:
+            rows = [tuple(row) for row in db.execute("SELECT title,detail FROM events")]
+        self.assertEqual(rows, [("Wake phrase not sure", "31% sure")])
+
+    def test_window_rests_after_a_minute_with_hey_jarvis_on(self):
+        from jarvis.app import IDLE_SECONDS
+        window = self.app._window = Mock()
+        self.app._opened_at = time.monotonic() - IDLE_SECONDS - 1
+        self.assertFalse(self.app.rest())
+        self.app._set("hands-free", True)
+        self.app._opened_at = time.monotonic()
+        self.assertFalse(self.app.rest())  # it has just been opened
+        window.hide.assert_not_called()
+        self.app._opened_at -= IDLE_SECONDS + 1
+        self.assertTrue(self.app.rest())
+        window.hide.assert_called_once()
+
+    def test_listener_starts_afresh_on_a_new_microphone(self):
+        self.app._waiting = True
+        def stop():
+            self.app._hotkey_stop.set()
+        with patch("jarvis.handsfree.microphone", side_effect=["a", "a", "", "b"] + ["b"] * 50), patch.object(self.app, "stop_wake", side_effect=stop) as stopped:
+            self.app.mind_microphone(0.01)
+        stopped.assert_called_once()
+        self.app._hotkey_stop.clear()
+        self.app._waiting = False  # in a conversation
+        threading.Timer(0.2, self.app._hotkey_stop.set).start()
+        with patch("jarvis.handsfree.microphone", side_effect=["a"] + ["b"] * 500), patch.object(self.app, "stop_wake") as stopped:
+            self.app.mind_microphone(0.01)
+        stopped.assert_not_called()
 
     def test_spoken_action(self):
         with patch("jarvis.windows_control.launch", return_value="Calculator opened") as launch:
@@ -886,7 +940,6 @@ class JarvisTest(unittest.TestCase):
         ask.assert_not_called()
 
     def test_levels_move_by_steps_and_loud_still_asks(self):
-        from jarvis import skills
         sound = MagicMock()
         sound.GetMasterVolumeLevelScalar.return_value = 0.5
         with patch("pycaw.pycaw.AudioUtilities.GetSpeakers") as speakers:
@@ -902,7 +955,6 @@ class JarvisTest(unittest.TestCase):
             sound.SetMasterVolumeLevelScalar.assert_not_called()
 
     def test_radio_off_asks_first(self):
-        from jarvis import skills
         switch = Mock(return_value=True)
         with patch("jarvis.skills.radios_for") as radios:
             radios.return_value.__getitem__.return_value = Mock(return_value=switch)
@@ -921,7 +973,6 @@ class JarvisTest(unittest.TestCase):
             skills.radio("everything off", no)
 
     def test_installed_programs_are_answered_from_this_pc(self):
-        from jarvis import skills
         with patch("winreg.OpenKey", side_effect=OSError), \
              patch.dict("jarvis.skills._apps", {"sample editor": ("Sample Editor", "s")}, clear=True):
             self.assertEqual(skills.installed("Sample Editor"), "Yes, Sample Editor is installed.")
@@ -960,6 +1011,74 @@ class JarvisTest(unittest.TestCase):
             speech_turn.transcribe(b"")
         ask.assert_called_once()
 
+    def test_heard_names_and_english_words_are_put_right(self):
+        from jarvis import hearing
+        apps = {name.casefold(): name for name in ("Claude", "Google Chrome", "Docker Desktop", "Visual Studio Code", "T3 Code (Beta)", "Notepad", "Calculator")}
+        for heard, meant in (
+            ("கிளாட் ஓப்பன் பண்ணு", "Claude open பண்ணு"), ("Glatt open பண்ணு.", "Claude open பண்ணு."), ("Cart GPT-Open பண்ணு", "ChatGPT Open பண்ணு"),
+            ("Crom open பண்ணு", "Chrome open பண்ணு"), ("Taka desktop open பண்ணு", "Docker Desktop open பண்ணு"),
+            ("Visual Studio கோட்டு open பண்ணு", "Visual Studio Code open பண்ணு"), ("டி த்ரீ கோட் ஓப்பன் பண்ணு", "T3 Code (Beta) open பண்ணு"),
+            ("யூடியூப்ல பேசாமலே பாட்டு ப்ளே பண்ணு", "YouTube-ல பேசாமலே பாட்டு play பண்ணு"), ("Open cloud and put a prompt", "Open Claude and put a prompt"),
+            # Nothing here names an app by its sound.
+            ("what is cloud computing", "what is cloud computing"), ("gold rate in Chennai", "gold rate in Chennai"), ("open the door", "open the door"),
+            ("open downloads", "open downloads"), ("I am glad to open my shop", "I am glad to open my shop"),
+        ):
+            with self.subTest(heard=heard):
+                self.assertEqual(hearing.tidy(heard, apps, skills._NO_APP), meant)
+        self.assertEqual(hearing.shape("கிளாட்"), hearing.shape("Claude"))
+        self.assertNotEqual(hearing.shape("gold"), hearing.shape("Claude"))
+        with patch.dict(skills._apps, {"claude": ("Claude", "id"), "paint": ("Paint", "id2")}, clear=True):
+            self.assertEqual(skills.find_app("Clad")[0], "Claude")
+            self.assertIsNone(skills.find_app("banana"))
+
+    def test_the_question_bank_survives_the_corrections(self):
+        from jarvis import phrases, web
+        for line in (Path(phrases.__file__).parent / "questions.txt").read_text("utf-8").splitlines():
+            if line.startswith("pc | "):
+                said = line.split(" | ")[1]
+                with self.subTest(said=said):
+                    self.assertEqual(phrases.understand(skills.tidy(said), web.timely), phrases.understand(said, web.timely))
+
+    def test_speech_example_is_not_taken_for_words(self):
+        from jarvis import hearing, speech_turn
+        self.assertEqual(speech_turn._echo(hearing.EXAMPLE), "")
+        self.assertEqual(speech_turn._echo("WatsApp open பண்ணு. Open WhatsApp."), "WatsApp open பண்ணு.")
+        for said in ("Claude open பண்ணு.", "Open Claude. Open WhatsApp.", "Dark mode podu. Volume 30."):
+            self.assertEqual(speech_turn._echo(said), said)
+
+    def test_a_used_up_speech_model_rests(self):
+        import io
+        import urllib.error
+        from jarvis import speech_turn
+        first, second = speech_turn.MODELS
+        refused = urllib.error.HTTPError("", 429, "", {"retry-after": "864"}, io.BytesIO())
+        with patch.dict(speech_turn._rest, clear=True), patch.object(providers, "get_key", return_value="k"), \
+             patch("jarvis.speech_turn.urllib.request.build_opener") as opener:
+            opener.return_value.open.side_effect = refused
+            with self.assertRaisesRegex(providers.Unavailable, "about 14 min"):
+                speech_turn._request(b"", first, "")
+            with patch("jarvis.speech_turn._request", return_value=("hello", "english")) as ask:
+                self.assertEqual(speech_turn.transcribe(b""), "hello")
+                self.assertEqual([call.args[1] for call in ask.call_args_list], [second])
+
+    def test_a_prompt_goes_into_the_ai_app(self):
+        from jarvis import brain
+        with patch("jarvis.skills.os.startfile") as start, patch("jarvis.skills.quick.browse") as browse, patch("jarvis.skills._handles", return_value=True):
+            said = skills.ask_ai("கிளாட்", "A Batman wallpaper & rain, 4K")
+            start.assert_called_once_with("claude://claude.ai/new?q=A%20Batman%20wallpaper%20%26%20rain%2C%204K")
+            self.assertRegex(said, skills.DONE["ask_ai"])
+            plan = json.dumps({"reply": "x", "spoken": "", "steps": [{"do": "open_app", "target": "Claude", "value": ""}, {"do": "ask_ai", "target": "claude", "value": "hi"}]})
+            self.assertEqual([step["do"] for step in brain.parse(plan)["steps"]], ["ask_ai"])
+            skills.ask_ai("ChatGPT", "hi")
+            browse.assert_called_once_with("https://chatgpt.com/?q=hi")
+            for name, prompt in (("evil", "x"), ("claude", " "), ("claude", "x" * 15000)):
+                with self.assertRaises(skills.Failed):
+                    skills.ask_ai(name, prompt)
+        with patch("jarvis.skills.os.startfile") as start, patch("jarvis.skills.quick.browse") as browse, patch("jarvis.skills._handles", return_value=False):
+            skills.ask_ai("claude", "hi")
+            browse.assert_called_once_with("https://claude.ai/new?q=hi")
+            start.assert_not_called()
+
     def test_tamil_voice_reads_the_tamil_text(self):
         words = "\u0bb5\u0ba3\u0b95\u0bcd\u0b95\u0bae\u0bcd"
         for token, heard in ((object(), words), (None, "Hello")):
@@ -971,7 +1090,6 @@ class JarvisTest(unittest.TestCase):
             self.assertEqual(speaker.Voice is token, token is not None)
 
     def test_skills_open_only_what_was_said(self):
-        from jarvis import skills
         with patch("jarvis.skills.quick.browse") as browse:
             skills.open_site("example.org", "go to example.org please")
             self.assertEqual(browse.call_args.args[0], "https://example.org")
@@ -1052,7 +1170,6 @@ class JarvisTest(unittest.TestCase):
                 self.assertEqual(run.call_args.args[:3], wanted, words)
 
     def test_a_skill_that_did_nothing_is_not_ticked(self):
-        from jarvis import skills
         context = dict(said="", workspace=self.data, confirm=lambda *_: False, app=self.app)
         with patch("jarvis.browser_tabs.front_browser", return_value=None):
             done = skills.run_all([{"do": "close_app", "target": "Edge", "value": ""}], **context)

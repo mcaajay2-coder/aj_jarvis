@@ -3,13 +3,16 @@ import audioop
 import io
 import json
 import os
+import queue
 import re
+import threading
+import time
 import urllib.request
 import urllib.error
 import wave
 from collections import deque
 
-from jarvis import providers
+from jarvis import hearing, providers
 
 
 def pcm_turn(frames, cancelled, level, patience=250):
@@ -40,20 +43,42 @@ def pcm_turn(frames, cancelled, level, patience=250):
     return b"".join(out)
 
 
-def record(cancelled, level, patience=250):
+_open, _open_lock = [0], threading.Lock()
+
+
+def microphone(block):
+    """Blocks of sound from the Windows default microphone, without end. Raises OSError when it stops giving any."""
     import sounddevice as sd
+    sound = queue.Queue()
+    with _open_lock:
+        if not _open[0]:
+            # PortAudio keeps the list of devices from its start, without a headset that came later.
+            sd._terminate()
+            sd._initialize()
+        _open[0] += 1
     try:
-        with sd.RawInputStream(samplerate=16000, channels=1, dtype="int16", blocksize=640) as mic:
-            def frames():
-                while True:
-                    yield bytes(mic.read(640)[0])
-            return pcm_turn(frames(), cancelled, level, patience)
+        with sd.RawInputStream(samplerate=16000, channels=1, dtype="int16", blocksize=block, callback=lambda data, *_: sound.put(bytes(data))):
+            while True:
+                try:
+                    yield sound.get(timeout=3)
+                except queue.Empty:
+                    raise OSError("The microphone stopped.") from None
     finally:
+        with _open_lock:
+            _open[0] -= 1
+
+
+def record(cancelled, level, patience=250):
+    frames = microphone(640)
+    try:
+        return pcm_turn(frames, cancelled, level, patience)
+    finally:
+        frames.close()
         level(0)
 
 
 # The full model first: on five Tamil samples it got 12% of the letters wrong, and the fast one 19%. Each has its own free quota.
-# No list of names goes along. Whisper repeated it as if the person had said it.
+# A bare list of names came back as if the person had said it. hearing.EXAMPLE is a few whole sentences instead, and _echo drops them.
 MODELS = ("whisper-large-v3", "whisper-large-v3-turbo")
 
 
@@ -65,13 +90,30 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def transcribe(pcm):
     """What was said. Speech that Whisper takes for a neighbouring language is heard again as Tamil."""
     text, language = _whisper(pcm)
+    text = _echo(text)
     if text and language and language.casefold() not in {"tamil", "ta", "english", "en"}:
-        text = _whisper(pcm, "ta")[0] or text
+        text = _echo(_whisper(pcm, "ta")[0]) or text
     return text
 
 
+def _echo(text):
+    """The text without what Whisper adds to a short clip: the example sentences, or the command once more in English."""
+    parts = [part for part in re.split(r"(?<=[.?!])\s+", text.strip()) if part]
+    examples = re.split(r"(?<=[.?!])\s+", hearing.EXAMPLE)
+    if len(parts) > 1 and all(part in examples for part in parts):
+        return ""
+    if len(parts) == 2 and re.search("[\u0b80-\u0bff]", parts[0]) and re.match(r"open \S", parts[1], re.I) and re.search(r"\bopen\b|ஓப்பன்|ஓபன்", parts[0], re.I):
+        return parts[0]
+    return text
+
+
+_rest = {}  # model: when Groq takes requests for it again
+
+
 def _whisper(pcm, language=""):
-    for model in MODELS:
+    # A used-up model is left alone for the time Groq named, so a turn does not wait for its refusal.
+    ready = [model for model in MODELS if _rest.get(model, 0) <= time.monotonic()]
+    for model in ready or MODELS:
         try:
             return _request(pcm, model, language)
         except providers.Unavailable as error:
@@ -92,7 +134,7 @@ def _request(pcm, model, language):
         return (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"{extra}\r\n\r\n'.encode()
                 + data + b"\r\n")
     body = (field("model", model.encode()) + field("response_format", b"verbose_json")
-            + field("temperature", b"0") + (field("language", language.encode()) if language else b"") + field("file", buf.getvalue(), '; filename="turn.wav"\r\nContent-Type: audio/wav')
+            + field("temperature", b"0") + field("prompt", hearing.EXAMPLE.encode()) + (field("language", language.encode()) if language else b"") + field("file", buf.getvalue(), '; filename="turn.wav"\r\nContent-Type: audio/wav')
             + f"--{boundary}--\r\n".encode())
     req = urllib.request.Request("https://api.groq.com/openai/v1/audio/transcriptions", data=body,
         headers={"User-Agent": "AJ-Jarvis/1.0", "Accept": "application/json", "Authorization": "Bearer " + key, "Content-Type": "multipart/form-data; boundary=" + boundary})
@@ -101,7 +143,12 @@ def _request(pcm, model, language):
             result = json.loads(response.read(300000))
     except urllib.error.HTTPError as exc:
         failure = providers.Unavailable if exc.code in {404, 408, 429, 500, 502, 503, 504} else ValueError
-        raise failure(f"Groq speech returned HTTP {exc.code}. " + ("The free limit is used up for now." if exc.code == 429 else "Check your key.")) from None
+        if exc.code == 429:
+            wait = (exc.headers or {}).get("retry-after") or ""
+            wait = min(3600, int(wait)) if wait.isdigit() else 5
+            _rest[model] = time.monotonic() + wait
+            raise failure(f"Groq's free limit for speech is used up. It takes the next turn in about {max(1, round(wait / 60))} min. You can type until then.") from None
+        raise failure(f"Groq speech returned HTTP {exc.code}. Check your key.") from None
     except (OSError, ValueError):
         raise providers.Unavailable("Groq speech is unavailable. Try again or use Windows speech.") from None
     segments = result.get("segments") or []

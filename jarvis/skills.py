@@ -6,7 +6,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from urllib.parse import quote_plus
+from urllib.parse import quote, quote_plus
 
 import win32api
 import win32con
@@ -16,7 +16,7 @@ from bridge.openskydive_bridge.commands.websites import SITES
 from bridge.openskydive_bridge.computer_appearance import appearance_control
 from bridge.openskydive_bridge.computer_radios import for_platform as radios_for
 
-from jarvis import browser_tabs, quick, teams, windows_control
+from jarvis import browser_tabs, hearing, quick, teams, windows_control
 
 PAGES = {
     "home": "", "display": "display", "night light": "nightlight", "sound": "sound", "notifications": "notifications",
@@ -40,6 +40,7 @@ SKILLS = {
     "close_app": "target: app name, or browser for the one in use",
     "close_tabs": "browser tabs, never close_app. target: current, all, others, or words of the tab title such as youtube; value: browser name if the user named one",
     "switch_tab": "target: tab number, next, previous, last, or words of the title; value: browser name if named",
+    "ask_ai": "puts a prompt into an AI app. target: claude, chatgpt, copilot or perplexity; value: the full prompt for it",
     "open_site": "target: site name or domain the user said",
     "look_up": "finds current facts and news online and answers here. target: English search words with full names, and the year if it helps",
     "web_search": "opens a results page in the browser, only when the user asks for a browser, Google or a site. target: words to find; value: site name, or empty for Google",
@@ -65,11 +66,11 @@ SKILLS = {
 DONE = {
     "open_app": r"(?:Opened|Switched to|Asked Windows|\w[\w ]* is open)", "close_app": r"(?:Closed the|.+ received the close request)",
     "volume": r"(?:Volume is|Muted|Unmuted)", "brightness": r"Brightness is", "radio": r"(?:Wi-Fi|Bluetooth) is", "teams_message": r"Sent to ",
-    "desktop_task": r"Started in ", "play_youtube": r"Opened the first", "system_info": r"(?!No battery)", "folder": r"Asked Windows",
+    "desktop_task": r"Started in ", "ask_ai": r"(?:Your prompt is|Asked) ", "play_youtube": r"Opened the first", "system_info": r"(?!No battery)", "folder": r"Asked Windows",
 }
 TITLES = {
     "open_app": "Open {0}", "close_app": "Close {0}", "close_tabs": "Close tabs: {0}", "switch_tab": "Go to tab: {0}",
-    "open_site": "Open {0}", "look_up": "Look up {0}", "web_search": "Search for {0}", "play_youtube": "Play {0} on YouTube", "theme": "Turn on {0} mode",
+    "open_site": "Open {0}", "ask_ai": "Put a prompt into {0}", "look_up": "Look up {0}", "web_search": "Search for {0}", "play_youtube": "Play {0} on YouTube", "theme": "Turn on {0} mode",
     "settings": "Open {0} settings", "volume": "Volume {0}", "brightness": "Brightness {0}", "radio": "Turn {0}", "installed": "Check whether {0} is installed", "media": "Media: {0}",
     "window": "Window: {0}", "folder": "Open {0}", "lock_screen": "Lock Windows", "screenshot": "Open the snipping bar",
     "system_info": "Read {0}", "teams_message": "Send a Teams message to {0}", "create_note": "Create the note {0}",
@@ -123,7 +124,21 @@ def find_app(name, wait=0.0):
     if parts and len(wanted) >= 3:
         return _apps[parts[0]]
     close = difflib.get_close_matches(wanted, _apps, 1, 0.84)
-    return _apps[close[0]] if close else None
+    if close:
+        return _apps[close[0]]
+    # Speech recognition writes a name it does not know by its sound: Glat, or கிளாட், for Claude.
+    meant = hearing.tidy("open " + name)[5:].casefold()
+    return _apps.get(meant) or _apps.get(hearing.closest(name, _apps) or "")
+
+
+# What a person opens, asks or closes that is no app, so no name is looked for in its place.
+_NO_APP = frozenset({*PAGES, *(page + " settings" for page in PAGES), *FOLDERS, *quick.PROGRAMS, *quick.EXTRA, *quick.ALIASES, *(name for site in SITES for name in site.names),
+                     "it", "this", "that", "them", "all", "me", "him", "her", "tab", "tabs", "window", "windows", "browser", "file", "folder", "app", "song", "door", "gold", "called", "mode", "screen"})
+
+
+def tidy(text):
+    """A spoken or typed sentence with its English words and app names spelled as they are."""
+    return hearing.tidy(text, {key: name for key, (name, _) in _apps.items()}, _NO_APP)
 
 
 def exact_app(name):
@@ -224,6 +239,39 @@ def open_site(name, said):
         quick.browse("https://" + site)
         return f"Opened {site}."
     return web_search(name, "")
+
+
+# The address that opens each one with a prompt already in its box.
+AI = {"claude": "https://claude.ai/new?q=", "chatgpt": "https://chatgpt.com/?q=", "copilot": "https://copilot.microsoft.com/?q=",
+      "perplexity": "https://www.perplexity.ai/search?q="}
+
+
+def ask_ai(name, prompt):
+    """Put a prompt into an AI app. Claude leaves it in the box for the person to read and send."""
+    name = hearing.tidy("ask " + name.casefold().strip())[4:].casefold().replace(" ", "")
+    if name not in AI:
+        raise Failed("I can put a prompt into Claude, ChatGPT, Copilot or Perplexity.")
+    if not prompt.strip():
+        raise Failed("Tell me what to ask.")
+    prompt, label = quote(prompt.strip(), safe=""), hearing.WRITTEN[name]
+    if len(prompt) > 14000:  # Claude cuts off what is longer.
+        raise Failed("That prompt is too long to hand over.")
+    if name == "claude" and _handles("claude"):
+        os.startfile("claude://claude.ai/new?q=" + prompt)
+    else:
+        quick.browse(AI[name] + prompt)
+    return f"Your prompt is in {label}. Press Enter there to send it, if it has not gone by itself."
+
+
+def _handles(scheme):
+    """Whether an app on this PC opens links of this kind."""
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, scheme) as key:
+            winreg.QueryValueEx(key, "URL Protocol")
+            return True
+    except OSError:
+        return False
 
 
 def web_search(words, site):
@@ -335,6 +383,8 @@ def run(step, *, said, workspace, confirm, app):
         return text
     if do == "open_site":
         return open_site(target, said)
+    if do == "ask_ai":
+        return ask_ai(target, value)
     if do == "look_up":
         return app.look_up(target, said)
     if do == "web_search":

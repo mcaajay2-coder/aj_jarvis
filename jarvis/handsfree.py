@@ -1,65 +1,217 @@
-"""Windows speech engine. Audio remains on the PC. Pause capture during playback."""
+"""Hey Jarvis. Everything that waits for the phrase runs on this PC: a small model scores the sound, and Windows speech gives a second opinion."""
+import audioop
+import base64
 import os
+import queue
 import subprocess
 import sys
+import threading
 import winreg
+from collections import deque
+from contextlib import closing
 from pathlib import Path
+
+from jarvis import speech_turn
 
 RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
 VALUE = "AJ Jarvis Voice"
-ENGINE = r"""
+MODELS = Path(__file__).resolve().parent / "wake"
+BLOCK = 1280  # samples in 80 ms
+# The model alone missed one in six with Indian voices, and Windows alone took every second ordinary sentence for the phrase.
+# A high score is enough. With a low one, Windows has to hear the phrase too.
+SURE, MAYBE = 0.5, 0.02
+# Windows speech: says "Yes?", checks an unsure phrase and takes dictation. One request per line on stdin, one answer per line.
+HELPER = r"""
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Speech
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $r=[System.Speech.Recognition.SpeechRecognitionEngine]::new()
+$judge=[System.Speech.Recognition.SpeechRecognitionEngine]::new()
 $s=[System.Speech.Synthesis.SpeechSynthesizer]::new()
 try {
-  $names=[System.Speech.Recognition.Choices]::new([string[]]@('Hey Jarvis','AJ Jarvis','Hey AJ Jarvis','Hello Jarvis'))
-  $wake=[System.Speech.Recognition.Grammar]::new([System.Speech.Recognition.GrammarBuilder]::new($names))
-  $dict=[System.Speech.Recognition.DictationGrammar]::new()
-  $r.LoadGrammar($wake)
-  $r.LoadGrammar($dict)
-  $dict.Enabled=$false
-  $r.SetInputToDefaultAudioDevice()
-  $cloud=__CLOUD__
-  while ($true) {
-    [Console]::WriteLine('READY')
-    do {
-      $heard=$r.Recognize([TimeSpan]::FromSeconds(12))
-    } until ($heard -and $heard.Confidence -ge 0.72)
-    $r.SetInputToNull()
-    [Console]::WriteLine('WAKE')
-    $s.Speak('Yes?')
-    $dict.Enabled=$true
-    $wake.Enabled=$false
-    do {
-      if ($cloud) {
-        [Console]::WriteLine('RECORD')
-      } else {
-        $r.SetInputToDefaultAudioDevice()
-        [Console]::WriteLine('LISTEN')
-        # A cough or a fan ends one Recognize call with low confidence. Keep listening for the full time.
-        $until=[DateTime]::UtcNow.AddSeconds(10)
-        $said=$null
-        $unclear=$false
-        while (!$said -and [DateTime]::UtcNow -lt $until) {
-          $words=$r.Recognize([TimeSpan]::FromSeconds([Math]::Max(1,($until-[DateTime]::UtcNow).TotalSeconds)))
-          if ($words -and $words.Confidence -ge 0.45) { $said=$words.Text } elseif ($words) { $unclear=$true }
-        }
-        $r.SetInputToNull()
-        if ($said) { [Console]::WriteLine('TEXT '+$said) }
-        elseif ($unclear) { [Console]::WriteLine('UNCLEAR') }
-        else { [Console]::WriteLine('MISSED') }
-      }
-      $next=[Console]::ReadLine()
-      if (!$next) {return}
-    } while ($next -eq 'AGAIN')
-    $wake.Enabled=$true
-    $dict.Enabled=$false
-    $r.SetInputToDefaultAudioDevice()
+  $r.LoadGrammar([System.Speech.Recognition.DictationGrammar]::new())
+  $words=@{
+    wake='Hey Jarvis','Hello Jarvis','Hi Jarvis','AJ Jarvis','Hey AJ Jarvis'
+    other='Hey Travis','Hello Travis','Hey Charles','Hello Charles','Hey George','Hello George','Hello Janice','Hello Jasmine','Hey Jeremy',
+      'Hey James','Hey Alexa','Hey Siri','Okay Google','Hey just','Hey guys','Hello service','the service','jar of','the jar','open the jar','the office','nervous','harvest','journey'
   }
-} finally { $r.Dispose(); $s.Dispose() }
+  foreach ($name in $words.Keys) {
+    $g=[System.Speech.Recognition.Grammar]::new([System.Speech.Recognition.GrammarBuilder]::new([System.Speech.Recognition.Choices]::new([string[]]$words[$name])))
+    $g.Name=$name
+    $judge.LoadGrammar($g)
+  }
+  $judge.UpdateRecognizerSetting('CFGConfidenceRejectionThreshold',20)
+  $format=[System.Speech.AudioFormat.SpeechAudioFormatInfo]::new(16000,[System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen,[System.Speech.AudioFormat.AudioChannel]::Mono)
+  [Console]::WriteLine('UP')
+  while ($line=[Console]::In.ReadLine()) {
+    if ($line -eq 'SAY') {
+      $s.Speak('Yes?')
+      [Console]::WriteLine('SAID')
+    } elseif ($line -eq 'HEAR') {
+      $r.SetInputToDefaultAudioDevice()
+      # A cough or a fan ends one Recognize call with low confidence. Keep listening for the full time.
+      $until=[DateTime]::UtcNow.AddSeconds(10)
+      $said=$null
+      $unclear=$false
+      while (!$said -and [DateTime]::UtcNow -lt $until) {
+        $heard=$r.Recognize([TimeSpan]::FromSeconds([Math]::Max(1,($until-[DateTime]::UtcNow).TotalSeconds)))
+        if ($heard -and $heard.Confidence -ge 0.45) { $said=$heard.Text } elseif ($heard) { $unclear=$true }
+      }
+      $r.SetInputToNull()
+      if ($said) { [Console]::WriteLine('TEXT '+$said) }
+      elseif ($unclear) { [Console]::WriteLine('UNCLEAR') }
+      else { [Console]::WriteLine('MISSED') }
+    } else {
+      $sound=[IO.MemoryStream]::new([Convert]::FromBase64String($line))
+      $best=0
+      try {
+        $judge.SetInputToAudioStream($sound,$format)
+        while ($heard=$judge.Recognize()) { if ($heard.Grammar.Name -eq 'wake' -and $heard.Confidence -gt $best) { $best=$heard.Confidence } }
+      } catch { } finally { $judge.SetInputToNull(); $sound.Dispose() }
+      [Console]::WriteLine($(if ($best -ge 0.5) {'WAKE'} else {'OTHER'}))
+    }
+  }
+} finally { $r.Dispose(); $judge.Dispose(); $s.Dispose() }
 """
+
+
+class Model:
+    """The openWakeWord "hey jarvis" model. Each block of 80 ms gives a score from 0 to 1."""
+
+    def __init__(self):
+        import numpy
+        import onnxruntime
+        options = onnxruntime.SessionOptions()
+        options.inter_op_num_threads = options.intra_op_num_threads = 1
+        def load(name):
+            return onnxruntime.InferenceSession(str(MODELS / f"{name}.onnx"), options, providers=["CPUExecutionProvider"])
+        self._np = numpy
+        self._mel, self._embed, self._wake = load("melspectrogram"), load("embedding_model"), load("hey_jarvis_v0.1")
+        self._input = self._wake.get_inputs()[0].name
+        self.reset()
+
+    def reset(self):
+        np = self._np
+        self._tail, self._seen = np.zeros(480, np.float32), 0
+        self._frames, self._features = np.ones((76, 32), np.float32), np.zeros((16, 96), np.float32)
+
+    def score(self, block):
+        np = self._np
+        sound = np.frombuffer(block, np.int16).astype(np.float32)
+        bands = self._mel.run(None, {"input": np.concatenate([self._tail, sound])[None]})[0].reshape(-1, 32) / 10 + 2
+        self._tail = sound[-480:]
+        self._frames = np.concatenate([self._frames, bands[-8:]])[-76:].astype(np.float32)
+        feature = self._embed.run(None, {"input_1": self._frames[None, ..., None]})[0].reshape(1, 96)
+        self._features = np.concatenate([self._features[1:], feature])
+        self._seen += 1
+        # The first blocks hold the made-up start values.
+        return float(self._wake.run(None, {self._input: self._features[None]})[0].squeeze()) if self._seen > 6 else 0.0
+
+
+def wait_wake(blocks, model, agrees, near=lambda score: None):
+    """True when the phrase is in the blocks of sound, False when they end. ``agrees`` is the second opinion on the last two seconds."""
+    sound, best, left = deque(maxlen=28), 0.0, 0
+    model.reset()
+    for block in blocks:
+        sound.append(block)
+        score = model.score(block)
+        if score >= SURE:
+            return True
+        if left:
+            best, left = max(best, score), left - 1
+            if left == 4 and agrees(b"".join(sound)):  # the phrase has ended
+                return True
+            if not left and best >= 0.1:
+                near(best)
+        elif score >= MAYBE:
+            best, left = score, 10
+    return False
+
+
+class Listener:
+    """Waits for the phrase in a thread of its own. Events come one per line, and a reply line moves a conversation on."""
+
+    def __init__(self, cloud):
+        self.stdout = self.stdin = self
+        self._cloud, self._over = cloud, threading.Event()
+        self._events, self._replies = queue.Queue(), queue.Queue()
+        self._helper = _helper()
+        threading.Thread(target=self._run, name="hey-jarvis", daemon=True).start()
+
+    def readline(self):
+        return self._events.get()
+
+    def write(self, line):
+        self._replies.put(line.decode().strip())
+
+    def flush(self):
+        pass
+
+    def poll(self):
+        return 0 if self._over.is_set() else None
+
+    def terminate(self):
+        self._over.set()
+        self._replies.put("")
+        self._helper.terminate()
+        self._tell("")
+
+    def _tell(self, event):
+        self._events.put(event.encode() + b"\n" if event else b"")
+
+    def _help(self, line):
+        self._helper.stdin.write(line.encode() + b"\n")
+        self._helper.stdin.flush()
+        answer = self._helper.stdout.readline().decode("utf8", "replace").strip()
+        if not answer:
+            raise RuntimeError("Windows speech stopped.")
+        return answer
+
+    def _blocks(self):
+        with closing(speech_turn.microphone(BLOCK)) as sound:
+            for block in sound:
+                if self._over.is_set():
+                    return
+                yield block
+
+    def _agrees(self, sound):
+        # A quiet voice from across the room, brought to the level of a near one.
+        peak = audioop.max(sound, 2) or 1
+        return self._help(base64.b64encode(audioop.mul(sound, 2, min(8.0, max(1.0, 12000 / peak)))).decode()) == "WAKE"
+
+    def _run(self):
+        try:
+            model = Model()
+            if self._helper.stdout.readline().strip() != b"UP":
+                raise RuntimeError("Windows speech did not start.")
+            while not self._over.is_set():
+                self._tell("READY")
+                with closing(self._blocks()) as blocks:  # lets go of the microphone before the question is recorded
+                    if not wait_wake(blocks, model, self._agrees, lambda score: self._tell(f"NEAR {round(100 * score)}")):
+                        break
+                self._tell("WAKE")
+                self._help("SAY")
+                while True:
+                    self._tell("RECORD" if self._cloud else "LISTEN")
+                    if not self._cloud:
+                        self._tell(self._help("HEAR"))
+                    if self._replies.get() != "AGAIN":
+                        break
+        except Exception:  # whatever it is, the page says that the microphone stopped and starts a new listener
+            pass
+        finally:
+            self._over.set()
+            self._helper.terminate()
+            self._tell("")
+
+
+def microphone():
+    """The id of the Windows default microphone, or "" when there is none. The caller has started COM."""
+    from pycaw.pycaw import AudioUtilities
+    try:
+        return AudioUtilities.GetMicrophone().GetId()
+    except (OSError, AttributeError):  # comtypes.COMError is an OSError
+        return ""
 
 
 def startup(enabled):
@@ -75,8 +227,30 @@ def startup(enabled):
                 pass
 
 
-def start(cloud=False):
+def check():
+    """0 when the packaged app has all that Hey Jarvis needs. It opens no microphone and no window."""
+    listener = Listener.__new__(Listener)
+    try:
+        model = Model()
+        for _ in range(20):
+            score = model.score(bytes(2 * BLOCK))
+        import sounddevice
+        sounddevice.query_hostapis()
+        listener._helper = _helper()
+        ready = listener._helper.stdout.readline().strip() == b"UP" and listener._help(base64.b64encode(bytes(32000)).decode()) == "OTHER"
+        listener._helper.terminate()
+        return 0 if ready and score < MAYBE else 2
+    except Exception:
+        return 1
+
+
+def _helper():
     exe = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    return subprocess.Popen([str(exe), "-NoProfile", "-NonInteractive", "-Command", ENGINE.replace("__CLOUD__", "$true" if cloud else "$false")],
-                            creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    return subprocess.Popen([str(exe), "-NoProfile", "-NonInteractive", "-Command", HELPER], creationflags=subprocess.CREATE_NO_WINDOW,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+
+def start(cloud=False):
+    if not (MODELS / "hey_jarvis_v0.1.onnx").is_file():
+        raise ValueError("The Hey Jarvis model is missing. Run scripts\\setup-jarvis.ps1 and build the app again.")
+    return Listener(cloud)

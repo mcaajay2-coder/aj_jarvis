@@ -148,3 +148,35 @@ Windows 11, 1 January 2027. `jarvis/questions.txt` now holds 218 requests from b
 - A check of the system performance took 1.2 s and an installed-app question 0.1 s, one run each.
 
 Not run: a real microphone, a Tamil Windows voice (none is installed on this PC), real changes of brightness, volume, Wi-Fi or Bluetooth, and the full `scripts/test.sh`, as this change is limited to the dashboard.
+
+## Hey Jarvis and a window that stays out of sight
+
+Measured with 242 clips made with five Windows voices, two of them Indian, at several speeds, levels and noise. The clips also served to choose the limits, so expect a little less in a real room.
+
+| Listener | Phrase heard | Woke at ordinary sentences | Woke at sentences made to sound alike |
+| --- | --- | --- | --- |
+| Before: Windows speech, a fresh one for each clip | 82 of 82 | 29 of 60 | 66 of 100 |
+| openWakeWord alone at 0.5 | 69 of 82 | 0 of 60 | 8 of 100 |
+| Now: both, the shipped code | 79 of 82 | 0 of 60 | 14 of 100 |
+
+- After two to four minutes of silence, talk or loud talk, the shipped code heard 60 of 60 phrases.
+- A test copy of the app with an empty profile and a sound file for the microphone: started hidden, opened 0.1 s after the phrase and hid again when nothing followed. The minute was shortened to 12 seconds for this run.
+- Why the phrase failed on the real microphone is not proven. The old listener was running on the right microphone. It closed the microphone at every noise, gave up for good after one error and left no trace of a near miss. All three are changed.
+- Not run: a person's voice, a headset change and sleep on the real PC.
+
+## Mixed Tamil and English speech
+
+30 short requests, 22 spoken by two open Tamil voices (Piper, Rasa) and 8 by two Indian English Windows voices, with light noise. A clip counts when every name in it is right.
+
+| Groq model and setting | Clips | Right as heard | Right after the corrections |
+| --- | --- | --- | --- |
+| whisper-large-v3, before | 14 | 3 | 7 |
+| whisper-large-v3 with the example sentence | 7 | 3 | 6 |
+| whisper-large-v3-turbo with the example sentence | 30 | 18 | 22 |
+
+- On the 7 clips that both settings of the first model heard, the old way got 0 right, the example sentence alone 3, and both together 6.
+- The free plan allows 100 clips a day per model. The measurement reached it, so the first model has no numbers for the other clips, the English ones among them.
+- The corrections were written after seeing these results, so a name they do not know will do worse.
+- The same turbo model on this PC's processor needed 38 s for one sentence, so there is no offline fallback for Tamil.
+- Planner, nine new requests and one older, one run each: gpt-oss-20b 9 of 10, qwen3.8-27b 6 of 6, gpt-oss-120b 3 of 5 before its free limit ended. One miss had the uncorrected name, one opened Claude twice, which the code now prevents.
+- Not run: a person's voice, and a real prompt handed to Claude, ChatGPT, Copilot or Perplexity.

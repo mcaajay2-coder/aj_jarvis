@@ -42,6 +42,11 @@ SYSTEM = (
     "- look_up cannot see this PC. Never use it for the screen, an open window, a file or a mailbox.\n"
     "- This PC's RAM, CPU, disk, battery or uptime: a system_info step, which reads and says the numbers. Never send the user to "
     "Task Manager or Settings for them. reply is then only the advice they asked for, in one or two sentences, or 'Checking.'\n"
+    "- Names come by their sound, also in Tamil letters: cloud, clod, glad or கிளாட் that is opened or asked is Claude, and chart GPT is ChatGPT. Take the app or "
+    "site that fits the request and write its real name in target. Ask back only when nothing fits.\n"
+    "- To open Claude, ChatGPT, Copilot or Perplexity and ask it something, or to put or write a prompt there: one ask_ai step and no open_app. value is the "
+    "finished prompt, which you write yourself in clear English from what the user wants. For a picture name the subject, style, light, mood, composition and size. "
+    "Without an app name, a request to write a prompt is answered in reply.\n"
     "- If a needed detail is missing, such as who gets a message, ask for it and leave steps empty.\n"
     "- A new question ends an unfinished request. Answer it, and do not take it as the detail you asked for. If the words make "
     "no sense, say that you did not catch them. Never turn unclear words into a note.\n"
@@ -128,6 +133,9 @@ def parse(answer):
             do, target, value = step["do"], step.get("target") or "", step.get("value") or ""
             if do not in SKILLS or not isinstance(target, str) or not isinstance(value, str) or len(target) > 800 or len(value) > 8000:
                 return None
+            # ask_ai opens the app itself. Opening it before would leave a second window.
+            if do == "ask_ai" and checked and checked[-1]["do"] in {"open_app", "open_site"} and checked[-1]["target"].casefold() == target.casefold():
+                checked.pop()
             checked.append({"do": do, "target": target, "value": value})
     except (AttributeError, KeyError, TypeError, ValueError):
         return None

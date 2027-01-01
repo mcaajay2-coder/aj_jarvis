@@ -75,8 +75,9 @@ for _kind, _forms in WORDS.items():
 _STEMS.sort(key=lambda stem: -len(stem[0]))
 _FILLER = {unicodedata.normalize("NFC", word) for word in FILLER}
 _LONGEST_ENDING = 7
+_LATIN_ENDING = re.compile(r"(?<=[a-z])-?(?:ஐ|ய|ல|க்கு|ah|ai|la)$")  # brightness-ஐ
 # One word that names both the thing and the change.
-SHORT = ((r"\bbrighten\b|\bbrighter\b", "brightness up"), (r"\blouder\b", "volume up"), (r"\bquieter\b", "volume down"),
+SHORT = ((r"\b(?:p|b|f)r?ightness\b", "brightness"), (r"\bscreen shot\b", "screenshot"), (r"\bbrighten\b|\bbrighter\b", "brightness up"), (r"\blouder\b", "volume up"), (r"\bquieter\b", "volume down"),
          (r"\bdim(?:mer)?\b(?! the brightness)", "brightness down"), (r"\ball the way up\b", "full"), (r"\ball the way down\b", "min"),
          (r"\b(?:on|in) (?:my|our|this|the) (?:system|pc|computer|laptop)\b", ""), (r"\bfree (?=(?:disk|storage|space))", ""), (r"^go (?:back )?to\b", ""),
          (r"\bplay (?=(?:the )?(?:next|previous|last)\b)", ""))
@@ -107,7 +108,7 @@ def _read(text):
             by = True
         elif word in _FILLER:
             continue
-        elif kind := _kind_of(word):
+        elif kind := _kind_of(_LATIN_ENDING.sub("", word)):
             kinds.append(kind)
         else:
             return None

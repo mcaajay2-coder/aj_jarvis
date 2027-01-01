@@ -25,6 +25,7 @@ from jarvis.workspace import TEXT, extract, read_text, safe_path, save_text
 ASSETS = Path(__file__).resolve().parent
 PROJECT = ASSETS.parent
 DATA = Path(os.environ["LOCALAPPDATA"]) / "AJ Jarvis"
+IDLE_SECONDS = 60
 
 
 def realign_webview(hwnd):
@@ -64,6 +65,9 @@ class Assistant:
         self._speech = None
         self._wake = None
         self._voice_level = 0
+        self._waiting = False  # the listener waits for the wake phrase
+        self._opened_at = 0.0
+        self._near_at = 0.0
         self._cancel_voice = threading.Event()
         self._window = None
         self._turns = []
@@ -147,8 +151,10 @@ class Assistant:
         """Opening the app again while an update waits starts the new one. Else the old one would only come to the front."""
         import win32event
         while not self._hotkey_stop.is_set():
-            if win32event.WaitForSingleObject(event, 1000) == 0 and self.update_ready():
-                return self.restart()
+            if win32event.WaitForSingleObject(event, 1000) == 0:
+                self._opened_at = time.monotonic()
+                if self.update_ready():
+                    return self.restart()
 
     def restart(self):
         self._restarting = True
@@ -384,10 +390,11 @@ class Assistant:
 
     def _plain(self, text, smart):
         """The steps of a request that needs no model to understand, or None."""
+        text = skills.tidy(text)
         steps = phrases.understand(text, web.timely if smart else None)
         if steps and not smart and any(step["do"] == "look_up" for step in steps):
             return None
-        if not steps and (found := re.fullmatch(r"(?:open|launch|start) (?:the )?(.+?)(?: app)?", windows_control.normalize(text))):
+        if not steps and (found := re.fullmatch(r"(?:open|launch|start) (?:the )?(.+?)(?: app)?", windows_control.normalize(speech_turn.command(text)))):
             if skills.exact_app(found[1]):
                 return [{"do": "open_app", "target": found[1], "value": ""}]
         return steps
@@ -1169,13 +1176,28 @@ class Assistant:
             if maximized:
                 win32gui.ShowWindow(hwnd, 3)
             self._normal_bounds = None
+        self._opened_at = time.monotonic()
         self._window.show()
         realign_webview(hwnd)
         return bool(self._normal_bounds)
 
     def hide_compact(self):
         if self._normal_bounds:
+            self.leave_screen()
+
+    def leave_screen(self):
+        """Take the window off the screen and the taskbar. With Hey Jarvis on, the phrase or opening the app brings it back."""
+        if self.hands_free_enabled():
+            self._window.hide()
+        else:
             self._window.minimize()
+
+    def rest(self):
+        """Called by the page after a minute without a sign of the person. True when the window went away."""
+        if not self.hands_free_enabled() or time.monotonic() - self._opened_at < IDLE_SECONDS:
+            return False
+        self._window.hide()
+        return True
 
     def dictate(self):
         script = """Add-Type -AssemblyName System.Speech
@@ -1263,7 +1285,7 @@ try { $r.Recognize([TimeSpan]::FromSeconds(8)).Text } finally { $r.Dispose() }""
         # None is silence. An empty answer means a voice was heard but no words, so Jarvis can ask again.
         if not pcm or cancelled():
             return None
-        return speech_turn.finish(speech_turn.transcribe(pcm), cancelled, lambda value: setattr(self, "_voice_level", value))
+        return skills.tidy(speech_turn.finish(speech_turn.transcribe(pcm), cancelled, lambda value: setattr(self, "_voice_level", value)))
 
     def capture_question(self):
         proc = self._wake
@@ -1277,7 +1299,7 @@ try { $r.Recognize([TimeSpan]::FromSeconds(8)).Text } finally { $r.Dispose() }""
             raise ValueError("Microphone unavailable. Check your Windows default input device.") from None
         if not pcm or cancelled():
             return None
-        words = speech_turn.finish(speech_turn.transcribe(pcm), cancelled, lambda value: setattr(self, "_voice_level", value))
+        words = skills.tidy(speech_turn.finish(speech_turn.transcribe(pcm), cancelled, lambda value: setattr(self, "_voice_level", value)))
         return None if cancelled() else words
 
     def ask_voice(self, words):
@@ -1348,12 +1370,37 @@ try { $r.Recognize([TimeSpan]::FromSeconds(8)).Text } finally { $r.Dispose() }""
             proc.stdin.write({"again": b"AGAIN\n", "sleep": b"SLEEP\n"}.get(resume, b"NEXT\n"))
             proc.stdin.flush()
         event = proc.stdout.readline().decode("utf8", "replace").strip()
+        self._waiting = event == "READY" or event.startswith("NEAR ")
+        if event.startswith("NEAR ") and time.monotonic() - self._near_at > 60:
+            self._near_at = time.monotonic()
+            self._event("Wake phrase not sure", event[5:] + "% sure")  # never the words
         if self._wake is not proc:
             return "STOP"
         if not event:
             self.stop_wake()
             raise ValueError("Voice stopped. Check Windows microphone access and the installed speech language.")
         return event
+
+    def mind_microphone(self, every=5):
+        """Start the listener afresh after sleep and when Windows changes the default microphone. It stays on the old one by itself."""
+        import pythoncom
+        pythoncom.CoInitialize()
+        try:
+            known, seen = handsfree.microphone(), time.time()
+            while not self._hotkey_stop.wait(every):
+                now, slept = handsfree.microphone(), time.time() - seen > every + 20
+                seen = time.time()
+                if (now != known or slept) and not self._waiting:
+                    if slept:
+                        known = None  # after the conversation
+                    continue
+                if now != known or slept:
+                    known = now
+                    if now:
+                        self._waiting = False
+                        self.stop_wake()  # the page starts a new one
+        finally:
+            pythoncom.CoUninitialize()
 
     def exit_jarvis(self):
         self._hotkey_stop.set()
@@ -1435,6 +1482,8 @@ try {
 
 
 def main():
+    if "--check-voice" in sys.argv:
+        raise SystemExit(handsfree.check())
     import win32api, win32event
     instance = win32event.CreateMutex(None, False, r"Local\AJJarvisDashboard")
     running = win32api.GetLastError() == 183
@@ -1469,7 +1518,7 @@ def main():
         width=1210,
         height=820,
         min_size=(435, 480),
-        minimized="--background" in sys.argv and api.hands_free_enabled(),
+        hidden="--background" in sys.argv and api.hands_free_enabled(),
         background_color="#0a121e",
         text_select=True,
     )
@@ -1478,7 +1527,7 @@ def main():
 
     def on_closing():
         if not api._hotkey_stop.is_set() and api.hands_free_enabled():
-            api._window.minimize()
+            api._window.hide()
             return False
 
     api._window.events.closing += on_closing
@@ -1489,6 +1538,7 @@ def main():
     api._window.events.closed += api._hotkey_stop.set
     skills.warm_apps()
     threading.Thread(target=api.watch_reopen, args=(reopened,), name="reopen", daemon=True).start()
+    threading.Thread(target=api.mind_microphone, name="microphone", daemon=True).start()
     door = None
     try:
         door = fast_server.FastServer(DATA / "fast.json", api.fast_plan, api.fast_step)
