@@ -58,6 +58,68 @@ ALIASES.update(
 )
 
 
+PROGRAMS = {"msedgewebview2": "Edge WebView inside other apps", "code": "VS Code", "msedge": "Edge", "chrome": "Chrome", "ms-teams": "Teams",
+            "explorer": "File Explorer", "winword": "Word", "powerpnt": "PowerPoint", "aj jarvis": "AJ JARVIS"}
+
+
+def busy_apps(seconds=0.7):
+    """Percent of the whole processor that each app used during this time."""
+    import win32api
+    import win32process
+
+    def read():
+        used = {}
+        for pid in win32process.EnumProcesses():
+            try:
+                handle = win32api.OpenProcess(0x1000, False, pid)
+            except win32api.error:
+                continue
+            try:
+                times = win32process.GetProcessTimes(handle)
+                used[pid] = (_program(handle), times["KernelTime"] + times["UserTime"])
+            except win32api.error:
+                pass
+            finally:
+                handle.Close()
+        return used
+    started, before = time.monotonic(), read()
+    time.sleep(seconds)
+    after, passed = read(), time.monotonic() - started
+    apps = {}
+    for pid, (name, used) in after.items():
+        if name and pid in before and before[pid][0] == name:
+            apps[name] = apps.get(name, 0) + (used - before[pid][1]) / 1e7 / passed / (os.cpu_count() or 1) * 100
+    return apps
+
+
+def _program(handle):
+    path, size = ctypes.create_unicode_buffer(1024), ctypes.c_ulong(1024)
+    if not ctypes.windll.kernel32.QueryFullProcessImageNameW(ctypes.c_void_p(int(handle)), 0, path, ctypes.byref(size)):
+        return ""
+    name = path.value.rsplit("\\", 1)[-1].removesuffix(".exe").removesuffix(".EXE")
+    return PROGRAMS.get(name.casefold(), name)
+
+
+def memory_by_app():
+    """Bytes that closing each app would give back. psutil takes seconds for this, as it falls back for protected processes."""
+    import win32api
+    import win32process
+    apps = {}
+    for pid in win32process.EnumProcesses():
+        try:
+            handle = win32api.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        except win32api.error:
+            continue  # Windows itself
+        try:
+            if name := _program(handle):
+                apps[name] = apps.get(name, 0) + win32process.GetProcessMemoryInfo(handle)["PagefileUsage"]
+        except win32api.error:
+            pass
+        finally:
+            handle.Close()
+    return apps
+
+
 def normalize(text):
     command = " ".join(text.casefold().split()).strip(" .?!")
     command = re.sub(r"^(?:hey )?(?:aj )?jarvis[ ,]+", "", command)
@@ -109,15 +171,14 @@ def _level(kind, action, confirm):
                     "SELECT * FROM WmiMonitorBrightness WHERE Active=True"))
         before = read()
         if action:
-            if action in {"up", "down"}:
-                target = max(0, min(100, before + (5 if action == "up" else -5)))
+            if action in {"up", "down"} or action[0] in "+-":
+                change = {"up": 10, "down": -10}.get(action) or int(action)
+                target = max(0, min(100, before + change))
             else:
                 target = int(action)
             if target > 100:
                 return "Choose a percentage between 0 and 100."
-            if (kind == "volume" and target > 75 and target > before) or (
-                kind == "brightness" and target < 10 and target < before
-            ):
+            if kind == "volume" and target > 75 and target > before:
                 if not confirm("Confirm level", f"Change {kind} from {before}% to {target}%?"):
                     return "Cancelled."
             if kind == "volume":

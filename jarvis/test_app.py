@@ -8,7 +8,7 @@ import unittest
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from jarvis import providers
 from jarvis.app import Assistant
@@ -673,7 +673,7 @@ class JarvisTest(unittest.TestCase):
             restart.assert_not_called()
 
     def test_search_trouble_is_said(self):
-        ask = self.smart(*[self.plan("Let me check.", ("look_up", "news"))] * 2)
+        ask = self.smart()
         fetch = self.feeds(news=OSError("down"), web=OSError("down"), google=OSError("down"), top=OSError("down"))
         answer = self.app.ask("latest news")
         self.assertFalse(answer["steps"][0]["ok"])
@@ -682,12 +682,12 @@ class JarvisTest(unittest.TestCase):
         fetch.side_effect = None
         fetch.return_value = b"<rss><channel></channel></rss>"
         self.assertIn("found nothing", self.app.ask("latest news")["text"])
-        self.assertEqual(ask.call_count, 2)
+        ask.assert_not_called()  # These words need no model, and neither does an empty result.
 
     def test_headlines_come_through_when_the_model_is_busy(self):
         from jarvis.providers import Unavailable
         self.feeds(news=OSError("down"), web=OSError("down"), google=self.NEWS.replace("India vs", "Cricket: India vs"), page=OSError("down"))
-        self.smart(self.plan("Let me check.", ("look_up", "cricket")), Unavailable("busy"), Unavailable("busy"))
+        self.smart(*[Unavailable("busy")] * 3)
         answer = self.app.ask("cricket news")
         self.assertTrue(answer["steps"][0]["ok"])
         self.assertIn("full schedule", answer["text"])
@@ -749,6 +749,50 @@ class JarvisTest(unittest.TestCase):
         with patch("jarvis.web.socket.getaddrinfo", side_effect=socket.gaierror), patch.object(web, "_public", web_public):
             self.assertEqual(web._page("https://example.com/", {"x"}), "")
 
+    def test_ram_is_read_and_said_with_the_advice(self):
+        from jarvis import windows_control
+        held = {"Chrome": 3 * 2**30, "Teams": 2**30, "a": 1, "b": 2, "c": 3}
+        self.smart({"reply": "Close tabs you do not need.", "spoken": "Close tabs.", "steps": [{"do": "system_info", "target": "memory", "value": ""}]})
+        with patch.object(windows_control, "memory_by_app", return_value=held), patch("jarvis.app.psutil.virtual_memory",
+                                                                                      return_value=Mock(percent=88.2, used=14 * 2**30, total=16 * 2**30)):
+            answer = self.app.ask("Check the RAM % used in my system and how to improve the")
+            self.assertEqual(self.app.ask("check the ram % used in my system")["route"], "Windows")
+        self.assertTrue(answer["steps"][0]["ok"])
+        self.assertIn("RAM is 88% used: 14.0 of 16.0 GB. Most is held by Chrome (3.0 GB), Teams (1.0 GB)", answer["text"])
+        self.assertTrue(answer["spoken"].endswith("Close tabs."))
+        self.assertGreater(sum(windows_control.memory_by_app().values()), 2**20)
+
+    def test_long_chats_are_shortened_for_the_model(self):
+        from jarvis import brain
+        turns = [{"role": role, "content": f"{role} {n} " + "x" * 3000 + " end"} for n in range(15) for role in ("user", "assistant")]
+        with patch("jarvis.brain._ask", return_value={"reply": "ok", "spoken": "ok", "steps": []}) as ask:
+            brain.plan("now this", turns, "m", "u", "k")
+        sent = ask.call_args.args[3]
+        self.assertLess(sum(len(turn["content"]) for turn in sent) - len(brain.SYSTEM), 6500)
+        self.assertEqual(sent[-1]["content"], "now this")
+        self.assertTrue(sent[-2]["content"].startswith("assistant 14 ") and sent[-2]["content"].endswith(" end"))
+        self.assertIn("user 1 ", sent[0]["content"])
+        self.assertNotIn("assistant 1 ", sent[0]["content"])
+        self.assertEqual(brain.context([{"role": "user", "content": "hi"}]), [{"role": "user", "content": "hi"}])
+
+    def test_empty_and_long_messages_say_what_is_wrong(self):
+        with self.assertRaisesRegex(ValueError, "did not get any words"):
+            self.app.ask_voice("...")
+        with self.assertRaisesRegex(ValueError, "25,000 characters"):
+            self.app.ask("x" * 25000)
+
+    def test_a_sentence_cut_by_a_pause_is_finished(self):
+        from jarvis import speech_turn
+        heard = iter(["RAM usage?", ""])
+        with patch.object(speech_turn, "record", return_value=b"1") as record, patch.object(speech_turn, "transcribe", side_effect=lambda pcm: next(heard)):
+            finish = lambda words: speech_turn.finish(words, lambda: False, lambda value: None)
+            self.assertEqual(finish("check this and improve the..."), "check this and improve the RAM usage?")
+            self.assertEqual(record.call_count, 1)
+            self.assertEqual(finish("open Chrome"), "open Chrome")
+            self.assertEqual(record.call_count, 1)
+            record.return_value = b""
+            self.assertEqual(finish("improve the"), "improve the")
+
     def test_found_answers_are_checked(self):
         from jarvis import brain
         self.assertEqual(brain.parse_found('{"reply": "a", "spoken": "", "used": [2, "x", true]}'), {"reply": "a", "spoken": "a", "used": [2]})
@@ -785,16 +829,146 @@ class JarvisTest(unittest.TestCase):
 
     def test_busy_model_falls_back_and_a_refused_key_does_not(self):
         from jarvis import brain
-        first, second = brain.MODELS
+        first, second, third = brain.MODELS
         with patch("jarvis.brain._ask", side_effect=[providers.Unavailable("HTTP 429"), {"reply": "x"}]) as ask:
             self.assertEqual(brain.plan("hi", [], first, "u", "k")[1], second)
             self.assertEqual(ask.call_count, 2)
+        with patch("jarvis.brain._ask", side_effect=[providers.Unavailable("HTTP 429")] * 2 + [{"reply": "x"}]) as ask:
+            self.assertEqual(brain.plan("hi", [], first, "u", "k")[1], third)
+            self.assertEqual([call.args[4] for call in ask.call_args_list], [True, True, False])
         with patch("jarvis.brain._ask", side_effect=[ValueError("HTTP 400"), {"reply": "x"}]) as ask:
             self.assertEqual(brain.plan("hi", [], first, "u", "k")[1], first)
             self.assertFalse(ask.call_args.args[4])
         with patch("jarvis.brain._ask", side_effect=ValueError("HTTP 401")) as ask, self.assertRaises(ValueError):
             brain.plan("hi", [], first, "u", "k")
         self.assertEqual(ask.call_count, 1)
+
+    def test_question_bank(self):
+        """Every request in questions.txt: the PC part is understood without a model, and nothing else is taken for a command."""
+        import importlib.util
+        from jarvis import phrases, web
+        place = Path(__file__).resolve().parents[1] / "scripts" / "jarvis-eval.py"
+        spec = importlib.util.spec_from_file_location("jarvis_eval", place)
+        bank = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bank)
+        rows = list(bank.questions())
+        self.assertGreater(len(rows), 90)
+        for who, said, wanted in rows:
+            with self.subTest(said):
+                steps = phrases.understand(said, web.timely)
+                if who == "pc":
+                    self.assertTrue(steps and bank.fits(steps, wanted), steps)
+                else:
+                    self.assertIsNone(steps)
+        for said in ("explain dark matter", "turn off the light", "increase my salary", "how to reduce volume of a gas", "don't lock the screen",
+                     "what happens if I mute the sound", "delete the volume", "is brightness bad for eyes"):
+            self.assertIsNone(phrases.understand(said, web.timely), said)
+
+    def test_answers_come_in_the_language_of_the_question(self):
+        from jarvis import brain
+        for text in ("what is the difference between RAM and ROM", "explain dark matter", "play a song", "say that in English, என்ன அது"):
+            self.assertEqual(brain.language(text), "English", text)
+        for text in ("வணக்கம்", "bore adikkuthu, oru joke sollu", "explain recursion in Tamil", "series eppo starts"):
+            self.assertIn("Tamil", brain.language(text), text)
+        ask = self.smart(self.plan("x"))
+        self.app.ask("explain dark matter")
+        self.assertTrue(ask.call_args.args[3][0]["content"].endswith("Write reply in English."))
+
+    def test_plain_words_need_no_model(self):
+        ask = self.smart()
+        with patch("jarvis.skills.windows_control._level", return_value="Brightness is now 0%.") as level:
+            answer = self.app.ask("பிரைட்னஸை ஆஃப் பண்ணு")
+            self.assertEqual((answer["route"], answer["steps"][0]["ok"]), ("Windows", True))
+            self.assertEqual(level.call_args.args[:2], ("brightness", "0"))
+            self.app.ask("increase volume by 20")
+            self.assertEqual(level.call_args.args[:2], ("volume", "+20"))
+        self.assertEqual([step["do"] for step in self.app.fast_plan("dark mode and volume 30")], ["theme", "volume"])
+        ask.assert_not_called()
+
+    def test_levels_move_by_steps_and_loud_still_asks(self):
+        from jarvis import skills
+        sound = MagicMock()
+        sound.GetMasterVolumeLevelScalar.return_value = 0.5
+        with patch("pycaw.pycaw.AudioUtilities.GetSpeakers") as speakers:
+            speakers.return_value.EndpointVolume = sound
+            no = Mock(return_value=False)
+            for target, level in (("up", 0.6), ("down", 0.4), ("+20", 0.7), ("-60", 0.0), ("30%", 0.3)):
+                skills._level("volume", target, no)
+                self.assertAlmostEqual(sound.SetMasterVolumeLevelScalar.call_args.args[0], level)
+            no.assert_not_called()
+            sound.SetMasterVolumeLevelScalar.reset_mock()
+            self.assertEqual(skills._level("volume", "+40", no), "Cancelled.")
+            no.assert_called_once()
+            sound.SetMasterVolumeLevelScalar.assert_not_called()
+
+    def test_radio_off_asks_first(self):
+        from jarvis import skills
+        switch = Mock(return_value=True)
+        with patch("jarvis.skills.radios_for") as radios:
+            radios.return_value.__getitem__.return_value = Mock(return_value=switch)
+            for target in ("bluetooth off", "Wi-Fi off"):
+                no = Mock(return_value=False)
+                with self.assertRaises(skills.Failed):
+                    skills.radio(target, no)
+                no.assert_called_once()
+            switch.assert_not_called()
+            self.assertEqual(skills.radio("bluetooth on", no), "Bluetooth is on.")
+            self.assertEqual(skills.radio("wifi off", Mock(return_value=True)), "Wi-Fi is off.")
+            switch.return_value = False
+            with self.assertRaises(skills.Failed):
+                skills.radio("bluetooth on", no)
+        with self.assertRaises(skills.Failed):
+            skills.radio("everything off", no)
+
+    def test_installed_programs_are_answered_from_this_pc(self):
+        from jarvis import skills
+        with patch("winreg.OpenKey", side_effect=OSError), \
+             patch.dict("jarvis.skills._apps", {"sample editor": ("Sample Editor", "s")}, clear=True):
+            self.assertEqual(skills.installed("Sample Editor"), "Yes, Sample Editor is installed.")
+            self.assertTrue(skills.installed("Nothing Like This").startswith("No, "))
+
+    def test_own_report_counts_times_and_no_words(self):
+        self.assertIn("nothing to measure", self.app.own_report())
+        self.app._event("Jarvis plan", "0.50s thinking \u00b7 theme ok 20 ms")
+        self.app._event("Jarvis plan", "1.50s thinking \u00b7 volume failed 9 ms")
+        self.app._event("Done on this PC", "brightness ok 30 ms")
+        self.app._event("Looked up online", "5 results in 0.8s \u00b7 2.0s in all")
+        said = self.app.own_report()
+        for part in ("3 requests, 1 of them", "1.0 s on average and 1.5 s", "1 web look-ups took 2.0 s", "2 of 3 actions"):
+            self.assertIn(part, said)
+
+    def test_performance_names_what_to_close(self):
+        from types import SimpleNamespace as Got
+        with patch("jarvis.app.windows_control.busy_apps", return_value={"Chrome": 12.0}), \
+             patch("jarvis.app.windows_control.memory_by_app", return_value={"Edge WebView inside other apps": 5 * 2**30, "Chrome": 2 * 2**30}), \
+             patch("jarvis.app.psutil.virtual_memory", return_value=Got(percent=90, used=14 * 2**30, total=16 * 2**30)):
+            said = self.app.performance()
+        said = said if isinstance(said, str) else said["text"]
+        self.assertIn("RAM 90%", said)
+        self.assertIn("Closing Chrome gives back about 2.0 GB", said)
+
+    def test_speech_falls_back_and_hears_tamil_again(self):
+        from jarvis import speech_turn
+        first, second = speech_turn.MODELS
+        with patch("jarvis.speech_turn._request", side_effect=[providers.Unavailable("429"), ("hello", "english")]) as ask:
+            self.assertEqual(speech_turn.transcribe(b""), "hello")
+            self.assertEqual([call.args[1] for call in ask.call_args_list], [first, second])
+        with patch("jarvis.speech_turn._request", side_effect=[("x", "malayalam"), ("\u0bb5\u0ba3\u0b95\u0bcd\u0b95\u0bae\u0bcd", "tamil")]) as ask:
+            self.assertEqual(speech_turn.transcribe(b""), "\u0bb5\u0ba3\u0b95\u0bcd\u0b95\u0bae\u0bcd")
+            self.assertEqual(ask.call_args.args[2], "ta")
+        with patch("jarvis.speech_turn._request", side_effect=ValueError("Check your key.")) as ask, self.assertRaises(ValueError):
+            speech_turn.transcribe(b"")
+        ask.assert_called_once()
+
+    def test_tamil_voice_reads_the_tamil_text(self):
+        words = "\u0bb5\u0ba3\u0b95\u0bcd\u0b95\u0bae\u0bcd"
+        for token, heard in ((object(), words), (None, "Hello")):
+            speaker = MagicMock()
+            speaker.WaitUntilDone.return_value = True
+            with patch("jarvis.app.voices.tamil", return_value=token), patch("win32com.client.Dispatch", return_value=speaker):
+                self.app.voice_reply("Hello", words)
+            self.assertEqual(speaker.Speak.call_args_list[0].args[0], heard)
+            self.assertEqual(speaker.Voice is token, token is not None)
 
     def test_skills_open_only_what_was_said(self):
         from jarvis import skills

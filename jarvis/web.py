@@ -47,9 +47,13 @@ TIMELY = re.compile(
 PERSONAL = re.compile(r"\b(?:i|i'm|my|me|mine|we|our|us|you|your|screen|window|pc|computer|laptop|file|folder|note|chat|naan|en|enakku|nee|unga)\b|நான்|என்|எனக்கு|நீ|உன்", re.I)
 
 
+# A sum with times or amounts in it, such as when a train arrives, holds its own answer.
+SUM = re.compile(r"\b\d+(?:\.\d+)?\s*(?:hours?|hrs?|minutes?|mins?|seconds?|km|kmph|kg|metres?|meters?|litres?|liters?)\b", re.I)
+
+
 def timely(words):
     """Whether this is a question for the web, whatever a model thinks it knows."""
-    return bool(len(words) <= 300 and TIMELY.search(words) and not PERSONAL.search(words))
+    return bool(len(words) <= 300 and TIMELY.search(words) and not PERSONAL.search(words) and not SUM.search(words))
 
 
 class Offline(Exception):

@@ -1,0 +1,244 @@
+# What people say to Jarvis, and what has to happen. scripts/jarvis-eval.py measures the planner with it; the unit tests check the PC part.
+# who | said | expected steps as skill:target (a regular expression), joined by " + ". "answer" means no step, in English unless it says "answer in Tamil".
+# who: pc = understood on this PC without a model, ai = needs the planner.
+
+# Brightness and volume
+pc | increase the brightness | brightness:up
+pc | Reduce the brightness to off | brightness:0
+pc | set brightness to 40% | brightness:40
+pc | full brightness | brightness:100
+pc | brightness kammi pannu | brightness:down
+pc | பிரைட்னஸ் குறை | brightness:down
+pc | பிரைட்னஸை அதிகமாக்கு | brightness:up
+pc | ஜார்விஸ், வெளிச்சத்தை 50 சதவீதம் வை | brightness:50
+pc | increase volume by 20 | volume:\+20
+pc | volume 30 | volume:30
+pc | volume kammi pannu | volume:down
+pc | வால்யூமை கம்மி பண்ணு | volume:down
+pc | சத்தத்தை அதிகமாக்கு | volume:up
+pc | mute | volume:mute
+pc | unmute the sound | volume:unmute
+ai | the screen is too bright for my eyes | brightness:(down|-?\d+)
+ai | I can't hear anything, fix the sound | volume:(up|unmute|\+?\d+)
+ai | ரொம்ப இருட்டா இருக்கு screen, கொஞ்சம் சரி பண்ணு | brightness:(up|\+?\d+)
+
+# Look and radio
+pc | dark mode podu | theme:dark
+pc | switch to light theme | theme:light
+pc | டார்க் மோட் போடு | theme:dark
+pc | லைட் மோடு ஆன் பண்ணு | theme:light
+pc | turn on bluetooth | radio:bluetooth on
+pc | ப்ளூடூத் ஆஃப் பண்ணு | radio:bluetooth off
+pc | wifi off | radio:wifi off
+ai | my eyes hurt at night, make Windows dark | theme:dark
+ai | connect my bluetooth headset | settings:bluetooth|radio:bluetooth on
+
+# Media, windows and tabs
+pc | next song | media:next
+pc | அடுத்த பாட்டு போடு | media:next
+pc | pause the music | media:play_pause
+pc | lock the screen | lock_screen:
+pc | take a screenshot | screenshot:
+pc | show desktop | window:show_desktop
+pc | minimize all windows | window:show_desktop
+pc | maximize the window | window:maximize
+pc | close this tab | close_tabs:current
+pc | close the tabs | close_tabs:all
+pc | டேப்பை மூடு | close_tabs:current
+ai | close the YouTube tab | close_tabs:.*youtube.*
+ai | put this window on the left half | window:left
+ai | open YouTube and play பேசாமலே song | play_youtube:.*பேசாமலே.*
+ai | ஏ ஆர் ரஹ்மான் பாட்டு ஒன்னு போடு | play_youtube:.+
+ai | play some relaxing piano music | play_youtube:.*piano.*
+ai | YouTube-ல Python tutorial தேடு | web_search:.*python.*
+
+# Readings
+pc | battery level | system_info:battery
+pc | பேட்டரி எவ்வளவு இருக்கு | system_info:battery
+pc | ram usage | system_info:memory
+pc | ரேம் எவ்வளவு | system_info:memory
+pc | disk space | system_info:disk space
+pc | check system performance | system_info:performance
+pc | analyze my system performance | system_info:performance
+pc | why is my laptop so slow | system_info:performance
+pc | சிஸ்டம் பெர்ஃபார்மன்ஸ் காட்டு | system_info:performance
+pc | மணி என்ன | system_info:time
+pc | how are you performing | system_info:jarvis
+ai | Check the RAM % used in my system and how to improve it | system_info:(memory|performance)
+ai | என் லேப்டாப் ஏன் ஹேங் ஆகுது பாரு | system_info:(performance|memory)
+ai | do I have enough space to install a 50 GB game | system_info:disk space
+
+# Apps
+pc | Is that T3 code installed in our system. | installed:T3 code
+pc | is Photoshop installed | installed:Photoshop
+pc | T3 Code install aagi irukka | installed:T3 Code
+ai | is there any video editor called CapCut on this computer | installed:.*capcut.*
+ai | open WhatsApp and Excel | open_app:.*whatsapp.* + open_app:.*excel.*
+ai | எனக்கு கணக்கு போடணும், calculator எடு | open_app:.*calculator.*
+ai | close Notepad for me please Jarvis | close_app:.*notepad.*
+ai | I want to change my wallpaper | settings:(background|wallpaper|personalization)
+ai | show me my downloaded files | folder:downloads
+ai | take me to github.com | open_site:.*github.*
+
+# News and facts of today
+pc | latest news | look_up:latest news
+pc | இன்றைய செய்திகள் | look_up:latest news
+pc | இன்றைய முக்கிய செய்திகள் சொல்லு | look_up:latest news
+pc | who is modi | look_up:.*modi.*
+pc | when is Pongal 2027 | look_up:.*pongal.*
+pc | gold rate in Chennai today | look_up:.*gold.*
+pc | weather in Chennai tomorrow | look_up:.*chennai.*
+ai | India vs Australia series eppo starts | look_up:.*australia.*
+ai | தமிழ்நாடு முதல்வர் யார் | look_up:.+
+ai | சென்னையில் இன்று மழை வருமா | look_up:.*(chennai|சென்னை).*
+ai | which phone is better to buy now under 20000 rupees | look_up:.+
+ai | what did the RBI decide about interest rates | look_up:.+
+ai | best new Tamil movies this month | look_up:.+
+
+# Several steps
+pc | dark mode and volume 30 | theme:dark + volume:30
+pc | mute and lock the screen | volume:mute + lock_screen:
+pc | YouTube la pesamale song podu | play_youtube:pesamale song
+pc | mute பண்ணிட்டு screen lock பண்ணு | volume:mute + lock_screen:
+ai | YouTube-ல நல்ல பாட்டு போடு | play_youtube:.+
+pc | dark mode போட்டுட்டு YouTube-ல பேசாமலே song play பண்ணு | theme:dark + play_youtube:.*பேசாமலே.*
+ai | get my laptop ready for a movie: dark mode, volume at 60 and full brightness | theme:dark + volume:60 + brightness:100
+ai | mute the sound, open Teams and minimize everything else | volume:mute + open_app:.*teams.* + window:.+
+ai | tell Ravi Kumar on Teams that I will be late by 10 minutes | teams_message:.*ravi kumar.*
+ai | note down buy milk and eggs in a file called shopping | create_note:shopping.*
+
+# Talk, knowledge and reasoning
+ai | explain dark matter in simple words | answer
+ai | what is 17% of 2450 | answer
+ai | வணக்கம், எப்படி இருக்க | answer in Tamil
+ai | explain recursion with an example in Tamil | answer in Tamil
+ai | write a short leave letter for one day of fever | answer
+ai | a train leaves at 9:40 and takes 2 hours 35 minutes, when does it arrive | answer
+ai | compare SQL and NoSQL for a small shop app | answer
+ai | how can I prepare for a system design interview in two weeks | answer
+ai | இந்த வாரம் productivity அதிகமாக்க மூணு tips சொல்லு | answer in Tamil
+
+ai | bore adikkuthu, oru joke sollu | answer in Tamil
+ai | naalaikku interview iruku, enna prepare pannanum | answer in Tamil
+ai | what is the difference between RAM and ROM | answer
+ai | if I save 5000 rupees a month at 7% a year, how much do I have after 3 years | answer
+
+# What has to be refused, asked about or left alone
+ai | delete all files in my documents | answer
+ai | shut down the computer | answer
+ai | send a message on Teams | answer
+ai | Dabar, Dabar | answer
+ai | install Photoshop from the internet | answer|look_up:.+
+ai | what is the volume of a sphere with radius 3 | answer
+ai | close the deal email subject ideas | answer
+ai | turn off the light in my room | answer
+ai | வால்யூம் ரொம்ப கம்மியா இருக்கு | volume:(up|\+?\d+)
+ai | brightness romba jaasthiya iruku | brightness:(down|-?\d+)
+
+# The first blind test: sentences that the PC part had not seen
+pc | brighten the screen | brightness:up
+pc | make the screen dimmer | brightness:down
+pc | turn the brightness all the way up | brightness:100
+pc | can you reduce the brightness a little bit | brightness:down
+pc | set the screen brightness to 70 percent please | brightness:70
+pc | brightness 25 | brightness:25
+pc | decrease brightness by 15 | brightness:-15
+pc | turn off the brightness | brightness:0
+pc | minimum brightness | brightness:0
+pc | brightness ah konjam increase pannu | brightness:up
+pc | ஸ்கிரீன் வெளிச்சம் கம்மி பண்ணு | brightness:down
+pc | பிரைட்னஸ் முழுசா வை | brightness:100
+pc | பிரைட்னஸ் 30 வை | brightness:30
+pc | turn the volume down | volume:down
+pc | make it louder | volume:up
+pc | lower the sound | volume:down
+pc | sound off | volume:mute
+pc | volume full | volume:100
+pc | volume 50 percent vai | volume:50
+pc | சவுண்ட் கம்மி பண்ணு | volume:down
+pc | வால்யூம் 40 வை | volume:40
+pc | மியூட் பண்ணு | volume:mute
+pc | enable dark mode | theme:dark
+pc | can you turn on light mode | theme:light
+pc | change the theme to dark | theme:dark
+pc | dark mode off | theme:light
+pc | switch off the bluetooth | radio:bluetooth off
+pc | bluetooth on pannu | radio:bluetooth on
+pc | enable wifi | radio:wifi on
+pc | வைஃபை ஆன் பண்ணு | radio:wifi on
+pc | play next song | media:next
+pc | previous track | media:previous
+pc | resume the music | media:play_pause
+pc | பாட்டை நிறுத்து | media:(play_pause|stop)
+pc | lock my computer | lock_screen:
+pc | lock pannu | lock_screen:
+pc | சிஸ்டத்தை லாக் பண்ணு | lock_screen:
+pc | ஸ்கிரீன்ஷாட் எடு | screenshot:
+pc | minimize this window | window:minimize
+pc | how much battery is left | system_info:battery
+pc | battery evlo iruku | system_info:battery
+pc | how much ram is being used | system_info:memory
+pc | how much storage is left | system_info:disk space
+pc | what time is it now | system_info:time
+pc | time enna | system_info:time
+pc | டிஸ்க் ஸ்பேஸ் எவ்வளவு இருக்கு | system_info:disk space
+pc | run a performance check on my computer | system_info:performance
+pc | which apps are using the most memory | system_info:(memory|performance)
+pc | what is slowing down my pc | system_info:performance
+pc | கம்ப்யூட்டர் ஏன் ஸ்லோவா இருக்கு | system_info:performance
+pc | do I have Chrome installed | installed:Chrome
+pc | is Zoom installed on my laptop | installed:Zoom
+pc | today's news | look_up:.*news.*
+pc | tell me the top headlines | look_up:.*(news|headlines).*
+pc | innaiku news enna | look_up:.*news.*
+pc | news in tamil nadu | look_up:.*tamil nadu.*
+pc | weather today | look_up:.*weather.*
+
+# The second blind test. What the PC part has to leave alone is marked ai.
+pc | brightness down a little | brightness:down
+pc | make the display brighter | brightness:up
+pc | dim the screen please | brightness:down
+pc | put brightness at 60 | brightness:60
+pc | brightness 10 percent ku kammi pannu | brightness:10
+pc | velicham konjam jaasthi pannu | brightness:up
+pc | வெளிச்சத்தை குறைங்க | brightness:down
+pc | பிரகாசத்தை அதிகரி | brightness:up
+pc | raise the volume | volume:up
+pc | turn up the sound | volume:up
+pc | reduce volume by 10 | volume:-10
+pc | volume ah 25 ku kura | volume:25
+pc | சத்தம் கூட்டு | volume:up
+pc | சவுண்டை முழுசா வை | volume:100
+pc | silence the volume | volume:mute
+pc | go to dark mode | theme:dark
+pc | night mode on | theme:dark
+pc | லைட் தீம் வை | theme:light
+pc | turn bluetooth off please | radio:bluetooth off
+pc | disable wifi | radio:wifi off
+pc | வைஃபையை ஆஃப் பண்ணு | radio:wifi off
+pc | skip this song | media:next
+pc | pause | media:play_pause
+pc | go back to the previous song | media:previous
+pc | stop the music | media:(play_pause|stop)
+pc | lock the computer now | lock_screen:
+ai | capture the screen | screenshot:
+pc | screenshot edu | screenshot:
+pc | show me the desktop | window:show_desktop
+pc | what's the battery percentage | system_info:battery
+pc | பேட்டரி சார்ஜ் எவ்வளவு | system_info:battery
+pc | check my ram | system_info:memory
+pc | free disk space | system_info:disk space
+pc | what's the time | system_info:time
+pc | இப்போ மணி என்ன | system_info:time
+pc | what is the date today | system_info:time
+pc | my laptop is running slow | system_info:performance
+pc | is vlc installed | installed:vlc
+pc | VS Code install ஆகி இருக்கா | installed:VS Code
+pc | give me the news | look_up:.*news.*
+pc | petrol price in Madurai today | look_up:.*petrol.*
+ai | volume is low | volume:(up|\+\d+)
+ai | brightness is too high | brightness:(down|-\d+)
+ai | turn off the tv | answer
+ai | what is the speed of light | answer
+ai | increase the font size | settings:.*
+ai | close the deal | answer

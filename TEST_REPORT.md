@@ -1,5 +1,9 @@
 # AJ JARVIS verification
 
+## Shorter messages, pauses and RAM
+
+All 73 dashboard tests passed. New ones cover long chats, empty and oversized messages, a sentence with a pause in the middle, and the RAM reading. On this PC the RAM reading took 0.31 seconds in one run, against 12.4 seconds for a first version that used psutil. The longer pause and the second listening turn were not run with a real microphone, and no live model call was made.
+
 ## Answers from the web
 
 All 69 dashboard tests passed. New ones cover the answer and its sources, a look-up when the model answers a dated question from memory, a restart into a waiting update, headlines, no connection, a busy model, and pages that contain instructions. The first live question in the installed app took 28.6 seconds and found no date: some IPv6 addresses of Bing did not answer (9 of 39 connections; none of 39 on IPv4), and only headlines were read. Jarvis now tries IPv4 first, limits each connection to a second and reads the best pages. Six real searches without a model then took 2.7 to 4.6 seconds, one run each, while the tests ran beside them. The same question in the installed app then gave the right date and city with two sources in 5.6 seconds, in one run. Tamil answers, voice and other questions were not run with the model.
@@ -123,3 +127,24 @@ The initial two new tests reported one failure and one error before implementati
 - `bridge/.venv/Scripts/python.exe qa/release/speed_profile.py --out Jarvis-playback.html Dashboard=.local/first-video/Dashboard Floating=.local/first-video/Floating` produced [the installed playback profile](Jarvis-playback.html). One run per mode. Lookup and launch times are rounded UI readings. Remaining time includes polling and Chrome title detection. Different videos, ads and browser state mean the difference could be noise. There was no earlier first-video feature to compare.
 - `.venv/Scripts/python.exe .local/test-speech.py` returned READY, WAKE and TEXT What time is it from synthetic Windows WAV input. `.venv/Scripts/python.exe .local/speech-flow.py` printed PASS for synthetic wake, question, Windows answer and speech synthesis. The installed microphone listener reported ready and the Windows Run entry was verified. Playing synthetic speech through the PC speaker did not trigger an observed turn. User microphone accuracy and the next Windows login have not been verified. The PC was not rebooted.
 - The Apps UI showed both connections. No OAuth client was supplied, so no live Google login or data retrieval. No full upstream rerun, cross-platform suite, live desktop agent or cloud reasoning run for this Windows dashboard change. Prior full-suite limitations are recorded above.
+
+## Tamil, local requests and a question bank
+
+Windows 11, 1 January 2027. `jarvis/questions.txt` now holds 218 requests from basic to high level. Nothing in these measurements was carried out on the PC.
+
+- `.venv/Scripts/python.exe -m unittest jarvis.test_app`, split over four processes: 83 tests, all passed. `node --check jarvis/ui.js` printed nothing.
+- `.venv/Scripts/python.exe scripts/jarvis-eval.py`: 156 of 156 requests meant for the PC part were right, and none of the others was taken for a command. The rules were adjusted to this list, so the blind tests say more: two sets of sentences that the rules had not seen gave 77 right, 36 left to the model and none wrong. Both sets are now in the list.
+- The same script with `--model`, one call per request. After the first round it also checks the language of the answer. One run per request, so a difference of one or two is noise.
+
+| Model | Before, all its requests | After, mostly the ones that failed |
+| --- | --- | --- |
+| openai/gpt-oss-120b (used first) | 20 of 21 | 8 of 9 |
+| qwen/qwen3.8-27b | 9 of 21 | QWEN |
+| openai/gpt-oss-20b | 9 of 20 | B20 |
+
+- What the measurement found: Qwen was never told the form of a step, so every request that needed one failed. English questions were answered in Tamil. Sums were looked up online. A song title that is an ordinary Tamil word was not seen as a title, which the PC part now reads by itself. Median answer time was 0.4 to 0.9 s.
+- Known miss: gpt-oss-20b lowered the volume for "வால்யூம் ரொம்ப கம்மியா இருக்கு" (it is too low). It is used only when the first model is busy.
+- Whisper on five public Tamil recordings (FLEURS): letter errors fell from 19% with the earlier model and hint to 12% with whisper-large-v3. Three English sentences from a synthetic Indian voice came back right.
+- A check of the system performance took 1.2 s and an installed-app question 0.1 s, one run each.
+
+Not run: a real microphone, a Tamil Windows voice (none is installed on this PC), real changes of brightness, volume, Wi-Fi or Bluetooth, and the full `scripts/test.sh`, as this change is limited to the dashboard.

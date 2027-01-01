@@ -159,6 +159,7 @@ def request(provider, url, key, route, body=None, timeout=None):
             403: "Check model access.",
             404: "Check the endpoint or model ID.",
             400: "Check that the selected model accepts chat messages.",
+            413: "The message is too long for this model or its free limit. Send a shorter part.",
             429: "Check quota or retry later.",
             503: "The model is busy. Retry later or choose another model.",
         }

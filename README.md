@@ -93,6 +93,14 @@ Jarvis handles a request in two stages. Windows rules answer the common ones at 
 
 Ask about today and Jarvis looks it up: `latest news`, `Tamil Nadu news`, `India vs Australia series eppo starts`, `gold rate in Chennai`. It reads public Bing and Google News feeds and up to four of the pages they name, answers in your language in a second Groq call and shows its sources as buttons. No browser opens and no extra key is needed. Live scores and prices can be behind. Say `search Google for …` when you want the results page instead.
 
+Common requests are understood on this PC, in English, Tamil and Tanglish, and need neither Groq nor its quota: `increase the brightness`, `reduce the brightness to off`, `பிரைட்னஸ் குறை`, `volume kammi pannu`, `turn on bluetooth`, `is T3 Code installed`, `why is my laptop slow`. Brightness off is the lowest level of the screen. Turning Wi-Fi or Bluetooth off and raising the volume above 75% ask first.
+
+Ask `check system performance` for the processor, RAM, disk, the busiest apps and what would help most. Ask `how are you performing` for Jarvis's own numbers of today: requests, seconds per answer and how many actions worked.
+
+**Tamil voice.** Jarvis understands Tamil with **Tamil + English** on. To hear Tamil answers, Windows needs a Tamil voice: choose **Voice → Add Tamil voice**, add **Tamil (India)** with **Text-to-speech** in the Windows page that opens. Until then it shows Tamil and speaks English.
+
+Ask `RAM usage` to hear how much is in use and which apps hold most of it. Long chats are shortened before they go to the model: the last eight messages, and one line for each older request.
+
 Say or type `close this tab`, `close the tabs`, `close YouTube tabs` or `go to tab 2` for the Chrome, Edge or Brave window you used last. One tab closes at once. Several tabs are listed and ask first.
 
 In Act mode, the floating assistant (Ctrl + Alt + O) first offers a new request to Jarvis. If the Windows skills above can do it, no desktop model runs. Otherwise it works on the screen as before. Private, Background, Dry run, Guide and confirm-every-step sessions skip Jarvis, and so do follow-ups to the desktop model and requests with a password. This needs Jarvis running and a Groq key. Use **Desktop → Restart assistant** after an update.
@@ -121,6 +129,15 @@ After [setup](#setup) step 3, run the dashboard tests from the project folder:
 ```powershell
 .\.venv\Scripts\python.exe -m unittest jarvis.test_app -v
 ```
+
+`jarvis/questions.txt` lists what people say to Jarvis and what has to happen. Add a line for every request that went wrong, then measure. Nothing is carried out:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\jarvis-eval.py
+.\.venv\Scripts\python.exe scripts\jarvis-eval.py --model openai/gpt-oss-20b --most 20
+```
+
+The first line checks the part that this PC understands by itself. The second sends up to 20 requests to Groq with your saved key, which counts toward the free limit of about 100 calls a day for each model.
 
 See [requirements](REQUIREMENTS.md), [architecture](ARCHITECTURE.md), [development status](DEVELOPMENT_STATUS.md), [test results](TEST_REPORT.md), and [privacy details](docs/privacy.md).
 

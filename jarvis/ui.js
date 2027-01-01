@@ -274,7 +274,7 @@ async function answerAloud(words, turn) {
   if (turn !== session) return false;
   if (!answer || answer.route?.endsWith("MCP")) return false;
   setPhase("speaking");
-  await api.voice_reply(answer.spoken || answer.text);
+  await api.voice_reply(answer.spoken || answer.text, answer.text);
   return turn === session;
 }
 async function talkNow() {
@@ -431,7 +431,7 @@ function drawMsg(m) {
   if (!m.user && !m.error) {
     const row = make("div", "", "tail");
     row.append(make("small", (m.route || "Jarvis") + (m.seconds ? " · " + m.seconds + " s" : "")),
-      act("Read aloud", () => api.speak(m.spoken || m.text), "quiet"));
+      act("Read aloud", () => api.speak(m.spoken || m.text, m.text), "quiet"));
     item.append(row);
   }
   by("messages").append(item);
@@ -1037,10 +1037,10 @@ async function voicePage() {
     <p>Say “Hey Jarvis”, wait for “Yes?”, then ask a question. Speak again after my reply. I pause after 10 seconds of silence or when you say “Stop listening”. Try “Play a song on YouTube” or “Switch to dark mode”. Anyone nearby can trigger voice commands.</p>
     <p>Windows listens locally. Recognized questions can go to your selected AI provider. Jarvis speaks replies aloud. Closing the window minimizes it while this mode is on.</p>
     <label class="row"><input type="checkbox" id="cloudSpeech">Tamil &amp; English · Groq Whisper</label>
-    <p>When enabled, speech after the wake phrase and follow-up audio go to Groq. Wake detection stays local. Answers use the installed English voice. Turn this off for local English recognition.</p>
+    <p>When enabled, speech after the wake phrase and follow-up audio go to Groq. Wake detection stays local. Turn this off for local English recognition.</p>
     <strong id="wakeStatus"></strong>
     <div class="row"><button id="enableVoice" class="primary">Enable at sign-in</button><button id="stopWake">Disable &amp; stop</button><button id="quitApp">Quit Jarvis</button></div></div>
-    <div class="box form"><h2>Voice output</h2><div class="row"><button id="sample">Test voice</button><button id="mute">Stop voice</button></div></div>`);
+    <div class="box form"><h2>Voice output</h2><p id="tamilVoice" role="status">Checking the Tamil voice…</p><div class="row"><button id="sample">Test voice</button><button id="getTamil" hidden>Add Tamil voice</button><button id="mute">Stop voice</button></div></div>`);
   const control = by("cloudSpeech");
   control.checked = await api.voice_cloud();
   if (!control.isConnected) return;
@@ -1053,7 +1053,21 @@ async function voicePage() {
   bind("enableVoice", async () => {await api.set_hands_free(true); listenLoop()});
   bind("stopWake", async () => {session++; await api.set_hands_free(false); await api.stop_speech(); voiceStatus("Off")});
   bind("quitApp", () => api.exit_jarvis());
-  bind("sample", () => api.speak("Hello Ajay. Jarvis is ready."));
+  let tamil = false;
+  const checkTamil = async () => {
+    tamil = await api.tamil_voice();
+    if (!control.isConnected) return;
+    by("getTamil").hidden = tamil;
+    by("tamilVoice").textContent = tamil
+      ? "Tamil answers are read by the Windows Tamil voice."
+      : "Windows has no Tamil voice yet, so Jarvis shows Tamil answers and says them in English. Choose Add Tamil voice, then Add a language → தமிழ் (Tamil, India), keep Text-to-speech on, and install. It is free.";
+  };
+  bind("getTamil", async () => {
+    await api.add_tamil_voice();
+    notify("Come back to this page when Windows has installed Tamil.");
+  });
+  bind("sample", () => tamil ? api.speak("வணக்கம் அஜய். ஜார்விஸ் தயார்.", "வணக்கம் அஜய். ஜார்விஸ் தயார்.") : api.speak("Hello Ajay. Jarvis is ready."));
+  await checkTamil();
   bind("mute", () => api.stop_speech());
 }
 async function appsPage() {

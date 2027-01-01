@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -17,7 +18,7 @@ import webview
 import win32gui
 
 from jarvis import providers, routing
-from jarvis import windows_control, shared, google_mcp, handsfree, speech_turn, teams, handoff, brain, skills, browser_tabs, fast_server, quick, web
+from jarvis import windows_control, shared, google_mcp, handsfree, speech_turn, teams, handoff, brain, skills, browser_tabs, fast_server, quick, web, phrases, voices
 from jarvis.ocr import read_preview
 from jarvis.workspace import TEXT, extract, read_text, safe_path, save_text
 
@@ -304,7 +305,7 @@ class Assistant:
             _, model, url = self._profile("groq")
             epoch = self._chat_epoch
             # Document passages are reference text for a chat, never something that may lead to an action.
-            turns = [turn for turn in self._turns[-8:] if isinstance(turn["content"], str)
+            turns = [turn for turn in self._turns if isinstance(turn["content"], str)
                      and "Reference selected by Ajay:" not in turn["content"]]
         if not self._chat_lock.acquire(blocking=False):
             raise ValueError("A model request is already running.")
@@ -335,12 +336,15 @@ class Assistant:
         answer = "\n".join(filter(None, ["" if checked else found["reply"], results]))
         with self._lock:
             if epoch == self._chat_epoch:
-                self._turns = [*self._turns, {"role": "user", "content": text}, {"role": "assistant", "content": answer}][-12:]
+                self._turns = [*self._turns, {"role": "user", "content": text}, {"role": "assistant", "content": answer}][-40:]
         # Skill names and times only: the words of the request stay out of the activity log.
         self._event("Jarvis plan", f"{thought:.2f}s thinking · " + (
             ", ".join(f"{step['do']} {'ok' if step['ok'] else 'failed'} {step['ms']} ms" for step in done) or "answered"))
         return {"text": answer, "reply": found["reply"], "steps": done, "route": "Groq", "model": used,
-                "thought": round(thought, 2), "spoken": " ".join(step.get("spoken") or step["text"] for step in done) if done else found["spoken"]}
+                "thought": round(thought, 2), "spoken": " ".join([*(step.get("spoken") or step["text"] for step in done),
+                                    # A reading comes with advice, which is worth hearing. Other replies only announce the step.
+                                    *([found["spoken"]] if any(step["do"] == "system_info" for step in done) else [])])
+                if done else found["spoken"]}
 
     def look_up(self, words, question):
         """Search the public feeds and answer from them. The answer carries the pages it came from."""
@@ -378,9 +382,35 @@ class Assistant:
             raise ValueError("Ask again to open this page.")
         quick.browse(url)
 
+    def _plain(self, text, smart):
+        """The steps of a request that needs no model to understand, or None."""
+        steps = phrases.understand(text, web.timely if smart else None)
+        if steps and not smart and any(step["do"] == "look_up" for step in steps):
+            return None
+        if not steps and (found := re.fullmatch(r"(?:open|launch|start) (?:the )?(.+?)(?: app)?", windows_control.normalize(text))):
+            if skills.exact_app(found[1]):
+                return [{"do": "open_app", "target": found[1], "value": ""}]
+        return steps
+
+    def _do_plain(self, text, steps):
+        """Carry out a request that no model had to read."""
+        epoch = self._chat_epoch
+        done = skills.run_all(steps, said=text, workspace=self._root(), app=self,
+                              confirm=lambda title, message: self._window.create_confirmation_dialog(title, message))
+        answer = "\n".join(step["text"] for step in done)
+        with self._lock:
+            if epoch == self._chat_epoch:
+                self._turns = [*self._turns, {"role": "user", "content": text}, {"role": "assistant", "content": answer}][-40:]
+        self._event("Done on this PC", ", ".join(f"{step['do']} {'ok' if step['ok'] else 'failed'} {step['ms']} ms" for step in done))
+        return {"text": answer, "reply": "", "steps": done, "route": "Groq" if any(step["do"] == "look_up" for step in done) else "Windows",
+                "spoken": " ".join(step.get("spoken") or step["text"] for step in done)}
+
     def fast_plan(self, text):
         """The steps of a request typed in the desktop assistant, or None when that assistant should do it itself."""
-        if not self._brain_ready():
+        smart = self._brain_ready()
+        if steps := self._plain(text, smart):
+            return [{**step, "title": skills.title(step)} for step in steps]
+        if not smart:
             return None
         _, model, url = self._profile("groq")
         started = time.monotonic()
@@ -430,8 +460,10 @@ class Assistant:
 
     def _answer(self, text, attachment, image, voice=False):
         text = text.strip()
-        if not text or len(text) + len(attachment) > 24000:
-            raise ValueError("Enter a message under 24,000 characters.")
+        if not text:
+            raise ValueError("I did not get any words. Type or say your message again.")
+        if (size := len(text) + len(attachment)) > 24000:
+            raise ValueError(f"This message has {size:,} characters and the limit is 24,000. Send it in smaller parts.")
         if image and (
             attachment
             or not image.startswith("data:image/jpeg;base64,")
@@ -445,6 +477,8 @@ class Assistant:
             local = self._local(text, smart)
             if local is not None:
                 return {"text": local, "route": "Windows"}
+            if not routing.screen_request(text) and (steps := self._plain(text, smart)):
+                return self._do_plain(text, steps)
             if smart and not routing.screen_request(text) and (planned := self._plan(text)):
                 return planned
         with self._lock:
@@ -506,7 +540,7 @@ class Assistant:
                     url,
                     model,
                     key,
-                    turns,
+                    [*brain.context(turns[:-1], 8000, 14000), turns[-1]],
                     fast=automatic
                     and not vision
                     and routing.fast_reasoning(text, attachment),
@@ -565,8 +599,71 @@ class Assistant:
             raise ValueError("Enable automatic routing first.")
         return routing.capture_primary(self._window)
 
+    def memory_use(self):
+        """RAM in use and the apps that hold most of it. Every process of an app counts towards that app."""
+        apps = windows_control.memory_by_app()
+        ram = psutil.virtual_memory()
+        most = sorted(((size, name) for name, size in apps.items()), reverse=True)[:4]
+        return (f"RAM is {ram.percent:.0f}% used: {ram.used / 2**30:.1f} of {ram.total / 2**30:.1f} GB. Most is held by "
+                + ", ".join(f"{name} ({size / 2**30:.1f} GB)" for size, name in most) + "." if most else f"RAM is {ram.percent:.0f}% used.")
+
+    def performance(self):
+        """What loads the PC now, and the one thing that would help most."""
+        busy = windows_control.busy_apps()
+        held = windows_control.memory_by_app()
+        cpu, ram = min(100, sum(busy.values())), psutil.virtual_memory()
+        disk = shutil.disk_usage(os.environ["SystemDrive"] + os.sep)
+        days = (time.time() - psutil.boot_time()) / 86400
+        battery = psutil.sensors_battery()
+        fixed = {"Edge WebView inside other apps", "File Explorer", "AJ JARVIS", "svchost", "dwm", "csrss", "MsMpEng", "services", "lsass"}
+        top = sorted(((size, name) for name, size in busy.items() if size >= 1), reverse=True)[:3]
+        most = sorted(((size, name) for name, size in held.items()), reverse=True)[:3]
+        closable = next((row for row in sorted(((size, name) for name, size in held.items() if name not in fixed), reverse=True)), None)
+        lines = [f"Processor {cpu:.0f}%, RAM {ram.percent:.0f}% ({ram.used / 2**30:.1f} of {ram.total / 2**30:.1f} GB), "
+                 f"{disk.free / 2**30:.0f} GB free on the system drive"
+                 + (f", battery {battery.percent:.0f}%{' and charging' if battery.power_plugged else ''}." if battery else ".")]
+        if top:
+            lines.append("Busiest: " + ", ".join(f"{name} {size:.0f}%" for size, name in top) + ".")
+        if most:
+            lines.append("Most RAM: " + ", ".join(f"{name} {size / 2**30:.1f} GB" for size, name in most) + ".")
+        advice = []
+        if ram.percent >= 80 and closable:
+            advice.append(f"RAM is nearly full. Closing {closable[1]} gives back about {closable[0] / 2**30:.1f} GB.")
+        if cpu >= 70 and top:
+            advice.append(f"{top[0][1]} keeps the processor busy.")
+        if disk.free < 0.1 * disk.total:
+            advice.append("The system drive is almost full. Open storage settings to clear space.")
+        if days >= 7:
+            advice.append(f"Windows has run for {days:.0f} days. A restart helps.")
+        return "\n".join([*lines, " ".join(advice) or "Nothing stands out. The PC is in good shape."])
+
+    def own_report(self):
+        """How Jarvis performed today, from its activity log. The log holds times and skill names, never words."""
+        with self._connect() as db:
+            rows = db.execute("SELECT title,detail FROM events WHERE at >= ?", (dt.date.today().isoformat(),)).fetchall()
+        rows = [tuple(row) for row in rows]
+        plans = [detail for title, detail in rows if title == "Jarvis plan"]
+        local = [detail for title, detail in rows if title == "Done on this PC"]
+        lookups = [detail for title, detail in rows if title == "Looked up online"]
+        steps = [found for detail in plans + local for found in re.findall(r"\w+ (ok|failed) \d+ ms", detail)]
+        thought = [float(found[1]) for detail in plans if (found := re.match(r"([\d.]+)s thinking", detail))]
+        searched = [float(found[1]) for detail in lookups if (found := re.search(r"([\d.]+)s in all", detail))]
+        if not plans and not local:
+            return "No requests today yet, so there is nothing to measure."
+        said = [f"Today: {len(plans) + len(local)} requests, {len(local)} of them done on this PC without a model."]
+        if thought:
+            said.append(f"Groq took {sum(thought) / len(thought):.1f} s on average and {max(thought):.1f} s at most.")
+        if searched:
+            said.append(f"{len(searched)} web look-ups took {sum(searched) / len(searched):.1f} s on average.")
+        if steps:
+            said.append(f"{steps.count('ok')} of {len(steps)} actions worked.")
+        failed = sum(title == "Model request failed" for title, _ in rows)
+        return " ".join(said + ([f"{failed} model calls failed."] if failed else []))
+
     def system_info(self, name):
-        name = {"status": "system status", "cpu": "system status", "memory": "system status", "disk": "disk space"}.get(name, name)
+        name = {"status": "system status", "cpu": "performance", "ram": "memory", "disk": "disk space"}.get(name, name)
+        if reading := {"memory": self.memory_use, "performance": self.performance, "jarvis": self.own_report}.get(name):
+            return reading()
         if name not in {"battery", "disk space", "uptime", "system status", "time", "date"}:
             raise ValueError("That reading is not available.")
         return self._local(name)
@@ -640,6 +737,8 @@ class Assistant:
                 "Workspace examples: “create folder Work”, “create note memo.txt: Friday”, "
                 "“move file memo.txt to Work/memo.txt”. Use Ask about screen for local OCR or OpenRouter."
             )
+        if re.fullmatch(r"(?:(?:check|show|what is|what's|how much is|tell me) )?(?:the |my )?(?:system |pc )?(?:ram|memory)(?: (?:%|percent|percentage|usage|use|used|status))*(?: (?:in|on) (?:my|this|the) (?:system|pc|computer|laptop))?", command):
+            return self.memory_use()
         if command in {"system status", "check system status", "/status"}:
             ram = psutil.virtual_memory()
             return (
@@ -1162,7 +1261,9 @@ try { $r.Recognize([TimeSpan]::FromSeconds(8)).Text } finally { $r.Dispose() }""
         except Exception:
             raise ValueError("Microphone unavailable. Check your Windows default input device.") from None
         # None is silence. An empty answer means a voice was heard but no words, so Jarvis can ask again.
-        return speech_turn.transcribe(pcm) if pcm and not cancelled() else None
+        if not pcm or cancelled():
+            return None
+        return speech_turn.finish(speech_turn.transcribe(pcm), cancelled, lambda value: setattr(self, "_voice_level", value))
 
     def capture_question(self):
         proc = self._wake
@@ -1176,7 +1277,7 @@ try { $r.Recognize([TimeSpan]::FromSeconds(8)).Text } finally { $r.Dispose() }""
             raise ValueError("Microphone unavailable. Check your Windows default input device.") from None
         if not pcm or cancelled():
             return None
-        words = speech_turn.transcribe(pcm)
+        words = speech_turn.finish(speech_turn.transcribe(pcm), cancelled, lambda value: setattr(self, "_voice_level", value))
         return None if cancelled() else words
 
     def ask_voice(self, words):
@@ -1188,9 +1289,28 @@ try { $r.Recognize([TimeSpan]::FromSeconds(8)).Text } finally { $r.Dispose() }""
             self._remember_exchange(words, result)
         return result
 
-    def voice_reply(self, text):
+    def tamil_voice(self):
+        """Whether Windows has a voice that reads Tamil."""
+        import pythoncom
+        pythoncom.CoInitialize()
+        try:
+            return voices.tamil() is not None
+        finally:
+            pythoncom.CoUninitialize()
+
+    def add_tamil_voice(self):
+        """Open the Windows page where the person can add Tamil. Jarvis installs nothing by itself."""
+        os.startfile("ms-settings:regionlanguage")
+
+    def voice_reply(self, text, shown=""):
+        """Say a reply. ``shown`` is the text on the screen, which a Tamil voice reads when it is in Tamil."""
         import pythoncom
         import win32com.client
+        tamil = None
+        if voices.has_tamil(shown) or voices.has_tamil(text):
+            pythoncom.CoInitialize()
+            tamil = voices.tamil()
+            text = shown if tamil is not None and voices.has_tamil(shown) else text
         text = re.sub(r"https?://\S+|[`*#_]", "", text)[:900]
         if not text.strip():
             return
@@ -1200,6 +1320,8 @@ try { $r.Recognize([TimeSpan]::FromSeconds(8)).Text } finally { $r.Dispose() }""
         try:
             speaker = win32com.client.Dispatch("SAPI.SpVoice")
             speaker.Rate = 1
+            if tamil is not None:
+                speaker.Voice = tamil
             speaker.Speak(text, 1 | 16)  # Async, literal text
             while not speaker.WaitUntilDone(60):
                 if self._cancel_voice.is_set() or self._hotkey_stop.is_set():
@@ -1288,7 +1410,10 @@ try {
             self._wake = None
         return True
 
-    def speak(self, text):
+    def speak(self, text, shown=""):
+        if (voices.has_tamil(shown) or voices.has_tamil(text)) and self.tamil_voice():
+            threading.Thread(target=self.voice_reply, args=(text, shown or text), name="read-aloud", daemon=True).start()
+            return True
         self.stop_speech()
         script = "Add-Type -AssemblyName System.Speech; $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; [Console]::InputEncoding=[Text.UTF8Encoding]::new($false); $s.Speak([Console]::In.ReadToEnd()); $s.Dispose()"
         with self._lock:

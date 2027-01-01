@@ -14,6 +14,7 @@ import win32gui
 import win32process
 from bridge.openskydive_bridge.commands.websites import SITES
 from bridge.openskydive_bridge.computer_appearance import appearance_control
+from bridge.openskydive_bridge.computer_radios import for_platform as radios_for
 
 from jarvis import browser_tabs, quick, teams, windows_control
 
@@ -35,6 +36,7 @@ FOLDERS = {"downloads", "documents", "pictures", "desktop", "music", "videos"}
 # Each skill with the words the planner is told. target and value are plain text, checked again here.
 SKILLS = {
     "open_app": "target: installed Windows app name",
+    "installed": "says whether an app is on this PC. target: app name",
     "close_app": "target: app name, or browser for the one in use",
     "close_tabs": "browser tabs, never close_app. target: current, all, others, or words of the tab title such as youtube; value: browser name if the user named one",
     "switch_tab": "target: tab number, next, previous, last, or words of the title; value: browser name if named",
@@ -44,14 +46,15 @@ SKILLS = {
     "play_youtube": "target: song or video to find and play in the browser",
     "theme": "target: dark or light",
     "settings": "target: one of " + ", ".join(PAGES),
-    "volume": "target: 0-100, up, down, mute or unmute",
-    "brightness": "target: 0-100, up or down",
+    "volume": "target: 0-100, up, down, +20, -20, mute or unmute",
+    "brightness": "target: 0-100, up, down, or +20 or -20 for a change by that much. Off is 0",
+    "radio": "target: wifi on, wifi off, bluetooth on or bluetooth off",
     "media": "target: play_pause, next, previous or stop",
     "window": "target: show_desktop, minimize, maximize, left or right",
     "folder": "target: " + ", ".join(sorted(FOLDERS)),
     "lock_screen": "",
     "screenshot": "opens the Windows snipping bar",
-    "system_info": "target: battery, disk space, uptime, system status or time",
+    "system_info": "target: performance (processor, RAM, disk, busiest apps and advice, also for a slow PC), jarvis (how Jarvis itself performed today), memory (RAM and the apps that use most), battery, disk space, uptime, system status or time",
     "teams_message": "target: full name of the person; value: exact message",
     "create_note": "target: file name ending in .txt or .md; value: text",
     "desktop_task": "target: full instruction. Slow. Only for clicking inside an app when no other skill fits",
@@ -61,13 +64,13 @@ SKILLS = {
 # How a skill that answers with a sentence says that it did its work. Any other sentence is a failure.
 DONE = {
     "open_app": r"(?:Opened|Switched to|Asked Windows|\w[\w ]* is open)", "close_app": r"(?:Closed the|.+ received the close request)",
-    "volume": r"(?:Volume is|Muted|Unmuted)", "brightness": r"Brightness is", "teams_message": r"Sent to ",
+    "volume": r"(?:Volume is|Muted|Unmuted)", "brightness": r"Brightness is", "radio": r"(?:Wi-Fi|Bluetooth) is", "teams_message": r"Sent to ",
     "desktop_task": r"Started in ", "play_youtube": r"Opened the first", "system_info": r"(?!No battery)", "folder": r"Asked Windows",
 }
 TITLES = {
     "open_app": "Open {0}", "close_app": "Close {0}", "close_tabs": "Close tabs: {0}", "switch_tab": "Go to tab: {0}",
     "open_site": "Open {0}", "look_up": "Look up {0}", "web_search": "Search for {0}", "play_youtube": "Play {0} on YouTube", "theme": "Turn on {0} mode",
-    "settings": "Open {0} settings", "volume": "Volume {0}", "brightness": "Brightness {0}", "media": "Media: {0}",
+    "settings": "Open {0} settings", "volume": "Volume {0}", "brightness": "Brightness {0}", "radio": "Turn {0}", "installed": "Check whether {0} is installed", "media": "Media: {0}",
     "window": "Window: {0}", "folder": "Open {0}", "lock_screen": "Lock Windows", "screenshot": "Open the snipping bar",
     "system_info": "Read {0}", "teams_message": "Send a Teams message to {0}", "create_note": "Create the note {0}",
 }
@@ -121,6 +124,67 @@ def find_app(name, wait=0.0):
         return _apps[parts[0]]
     close = difflib.get_close_matches(wanted, _apps, 1, 0.84)
     return _apps[close[0]] if close else None
+
+
+def exact_app(name):
+    """The app with just this name. Nothing else may open without a model having read the sentence."""
+    return _apps.get(" ".join(name.casefold().split()))
+
+
+def installed(name):
+    """Whether an app is in the Start menu or in the list of installed programs."""
+    import winreg
+    name = " ".join(name.split())[:60]
+    if not name:
+        raise Failed("Tell me which app to look for.")
+    wanted, known = name.casefold(), {}
+    for hive, path in ((winreg.HKEY_LOCAL_MACHINE, "SOFTWARE"), (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node"), (winreg.HKEY_CURRENT_USER, "SOFTWARE")):
+        try:
+            with winreg.OpenKey(hive, path + r"\Microsoft\Windows\CurrentVersion\Uninstall") as root:
+                for index in range(winreg.QueryInfoKey(root)[0]):
+                    try:
+                        with winreg.OpenKey(root, winreg.EnumKey(root, index)) as entry:
+                            title = winreg.QueryValueEx(entry, "DisplayName")[0]
+                            known[title.casefold()] = title, _value(winreg, entry, "DisplayVersion")
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    match = sorted((key for key in known if re.search(rf"(?<!\w){re.escape(wanted)}(?!\w)", key)), key=len)
+    if match:
+        title, version = known[match[0]]
+        return f"Yes, {title} is installed" + (f", version {version}." if version and version not in title else ".")
+    if app := find_app(name, 6):
+        if wanted in app[0].casefold():
+            return f"Yes, {app[0]} is installed."
+        return f"I found no app called “{name}”. The closest one is {app[0]}."
+    return f"No, I found no app called “{name}” on this PC."
+
+
+def _value(winreg, entry, name):
+    try:
+        return str(winreg.QueryValueEx(entry, name)[0])
+    except OSError:
+        return ""
+
+
+def radio(target, confirm):
+    found = re.fullmatch(r"(wifi|bluetooth) (on|off)", target.casefold().replace("wi-fi", "wifi").strip())
+    if not found:
+        raise Failed("Choose Wi-Fi or Bluetooth, on or off.")
+    name, state = {"wifi": "Wi-Fi", "bluetooth": "Bluetooth"}[found[1]], found[2]
+    lost = "The internet stops, and Jarvis can then only do what this PC does by itself." if found[1] == "wifi" else "A Bluetooth mouse, keyboard or headset stops."
+    if state == "off" and not confirm(f"Turn {name} off?", lost):
+        raise Failed("Cancelled.")
+    switch = radios_for("win32")[f"{found[1]}_{state}"](f"{found[1]}_{state}")
+    if not switch:
+        raise Failed(f"Windows does not let Jarvis switch {name} on this PC.")
+    try:
+        if not switch(lambda: True):
+            raise Failed(f"Windows did not turn {name} {state}.")
+    except (TimeoutError, RuntimeError):
+        raise Failed(f"Windows did not confirm that {name} is {state}.") from None
+    return f"{name} is {state}."
 
 
 def open_app(name, workspace):
@@ -225,6 +289,9 @@ def window(action):
 
 def _level(kind, target, confirm):
     target = target.casefold().strip().rstrip("%").strip()
+    if re.fullmatch(r"[+-]\d{1,3}", target) or not target:
+        return windows_control._level(kind, target, confirm)
+    target = {"off": "0", "min": "0", "max": "100", "full": "100"}.get(target, target) if kind == "brightness" else target
     words = target if target in {"mute", "unmute"} and kind == "volume" else f"set {kind} to {target}"
     if target in {"up", "down"}:
         words = f"{kind} {target}"
@@ -282,6 +349,10 @@ def run(step, *, said, workspace, confirm, app):
         return settings(target)
     if do in {"volume", "brightness"}:
         return _level(do, target, confirm)
+    if do == "radio":
+        return radio(target, confirm)
+    if do == "installed":
+        return installed(target)
     if do == "media":
         key = KEYS.get(target.casefold())
         if not key:
