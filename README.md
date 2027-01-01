@@ -1,6 +1,56 @@
 # AJ JARVIS
 
-AJ JARVIS is Ajay's personal Windows assistant. Open **Start AJ JARVIS.cmd** in this folder, or run **release\AJ JARVIS\AJ JARVIS.exe**. The packaged app includes the native openSkydive desktop engine.
+AJ JARVIS is Ajay's personal Windows assistant. After [setup](#setup), open **Start AJ JARVIS.cmd** in this folder, or run **release\AJ JARVIS\AJ JARVIS.exe**. The packaged app includes the native openSkydive desktop engine.
+
+## Setup
+
+You need 64-bit Windows 11, an internet connection and about 3 GB of free disk space. The app itself is not in this repository, so build it once on each PC.
+
+1. **Install the tools.** Open PowerShell and run these lines. Then close PowerShell and open it again.
+
+   ```powershell
+   winget install --id Git.Git -e
+   winget install --id astral-sh.uv -e
+   winget install --id 7zip.7zip -e
+   ```
+
+2. **Download the code.** Choose a folder that you will keep.
+
+   ```powershell
+   git clone https://github.com/mcaajay2-coder/aj_jarvis.git
+   cd aj_jarvis
+   ```
+
+3. **Install the parts.** This sets up Python 3.12 in the project folder and downloads the desktop engine (about 110 MB).
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts\setup-jarvis.ps1
+   ```
+
+4. **Build the app.** This takes about 5 to 10 minutes.
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts\package-jarvis.ps1
+   ```
+
+5. **Start it.** Double-click **Start AJ JARVIS.cmd** in the project folder.
+6. **Add a Groq key.** Create one in the [Groq console](https://console.groq.com/keys). In Jarvis, open **Models**, check that **Automatic routing** is on, select **Groq reasoning**, paste the key and choose **Save route**. Windows commands such as `open Notepad` work without a key.
+7. **Turn on voice (optional).** Open **Voice**. Select **Tamil & English · Groq Whisper** if you speak Tamil, then choose **Enable at sign-in**. Say **Hey Jarvis**, wait for **Yes?**, then speak.
+8. **Turn on the floating assistant (optional).** It clicks and types inside apps. In **Models**, select **OpenRouter vision**, add an [OpenRouter key](https://openrouter.ai/keys) and choose **Save route**. Then choose **Desktop → Start desktop** and press **Ctrl + Alt + O**.
+
+To check the setup, type `system status` on the **Talk** page.
+
+**If something goes wrong**
+
+| What you see | What to do |
+| --- | --- |
+| `uv` or `git` is not recognized | Close PowerShell, open it again and retry. |
+| `Provide -SevenZip with the path to a 7z.exe…` | Install 7-Zip (step 1). If it is in another folder, add `-SevenZip 'C:\path\to\7z.exe'` to the step 3 command. |
+| `Engine download failed` or `Engine checksum mismatch` | Check the connection and run step 3 again. |
+| `Run setup-jarvis.ps1 first` | Step 3 did not finish. Run it again and read its last message. |
+| `Copying the dashboard failed` or `Bundling the desktop engine failed` | Choose **Voice → Quit Jarvis**, quit the floating assistant from its tray menu, then run step 4 again. |
+
+**To update**, quit both apps the same way, then run `git pull` and steps 3 to 5 in the project folder. Your keys and settings stay.
 
 Try **Open Chrome and search YouTube for Python** or **YouTube la Python search pannu** in dashboard chat or Alt + Space. Jarvis opens the results directly. The desktop engine also recognizes short requests when Chrome is the default browser. Quit both apps and reopen AJ JARVIS after updating.
 
@@ -62,14 +112,12 @@ For a task inside an application, open it first, then press **Ctrl + Alt + O** w
 
 The dashboard has an explicit provider selection. The chosen provider's own availability, rate limits, and pricing apply. Provider contracts are described in the [Groq compatibility guide](https://console.groq.com/docs/openai) and [OpenRouter API](https://openrouter.ai/docs).
 
-## Build and verify
+## Tests
 
-From the project directory in PowerShell, the following commands set up a fresh checkout, run the dashboard tests, and package the application. The setup accepts `-SevenZip 'C:\path\to\7z.exe'` when 7-Zip is outside PATH.
+After [setup](#setup) step 3, run the dashboard tests from the project folder:
 
 ```powershell
-.\scripts\setup-jarvis.ps1
 .\.venv\Scripts\python.exe -m unittest jarvis.test_app -v
-.\scripts\package-jarvis.ps1
 ```
 
 See [requirements](REQUIREMENTS.md), [architecture](ARCHITECTURE.md), [development status](DEVELOPMENT_STATUS.md), [test results](TEST_REPORT.md), and [privacy details](docs/privacy.md).
