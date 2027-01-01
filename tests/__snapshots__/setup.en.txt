@@ -78,6 +78,9 @@ Connect a cloud model
 Choose a provider.
 aria-label: Provider
 OpenRouter
+Groq
+NVIDIA NIM
+Together AI
 Anthropic
 OpenAI
 Google

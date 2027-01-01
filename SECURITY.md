@@ -1,5 +1,7 @@
 # Security
 
+AJ JARVIS keeps dashboard keys in Windows Credential Manager. Dashboard file writes are scoped to the selected workspace. Existing-file edits require a confirmation, a matching previous version and an automatic backup. Links and Windows device paths are refused. Cloud chat output is displayed as text. The native desktop overlay starts in Dry run with click/keystroke confirmation enabled. The overlay acts with the current user's desktop permissions when the user selects an execution mode. Further data handling is documented in [privacy](docs/privacy.md).
+
 openSkydive sees your screen and clicks and types in your apps. A bug that lets it do more than you allowed is
 a security problem, even when no attacker is involved.
 

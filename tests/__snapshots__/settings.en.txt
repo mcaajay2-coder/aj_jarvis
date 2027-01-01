@@ -18,6 +18,9 @@ Add a model or change a key
 Provider
 aria-label: Provider
 OpenRouter
+Groq
+NVIDIA NIM
+Together AI
 Anthropic
 OpenAI
 Google
@@ -373,6 +376,9 @@ Your notes stay here, and none goes with any request.
 + Provider
 + aria-label: Provider
 + OpenRouter
++ Groq
++ NVIDIA NIM
++ Together AI
 + Anthropic
 + OpenAI
 + Google
@@ -1165,6 +1171,9 @@ Dictation listens again after each task, and runs what you say. It stops when yo
 + Add a model or change a key
 + Provider
 + aria-label: Provider
++ Groq
++ NVIDIA NIM
++ Together AI
 + Anthropic
 + OpenAI
 + Google
@@ -1541,6 +1550,9 @@ Add a model or change a key
 Provider
 aria-label: Provider
 OpenRouter
+Groq
+NVIDIA NIM
+Together AI
 Anthropic
 OpenAI
 Google

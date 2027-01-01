@@ -9,6 +9,33 @@
     "suggestedModel": "qwen/qwen4-35b-a3b"
   },
   {
+    "id": "groq",
+    "name": "Groq",
+    "address": "https://api.groq.com/openai/v1",
+    "keyVariable": "GROQ_API_KEY",
+    "keyPage": "console.groq.com/keys",
+    "keyOptional": false,
+    "suggestedModel": ""
+  },
+  {
+    "id": "nvidia",
+    "name": "NVIDIA NIM",
+    "address": "https://integrate.api.nvidia.com/v1",
+    "keyVariable": "NVIDIA_API_KEY",
+    "keyPage": "build.nvidia.com",
+    "keyOptional": false,
+    "suggestedModel": ""
+  },
+  {
+    "id": "together",
+    "name": "Together AI",
+    "address": "https://api.together.ai/v1",
+    "keyVariable": "TOGETHER_API_KEY",
+    "keyPage": "api.together.ai",
+    "keyOptional": false,
+    "suggestedModel": ""
+  },
+  {
     "id": "anthropic",
     "name": "Anthropic",
     "address": "https://api.anthropic.com",

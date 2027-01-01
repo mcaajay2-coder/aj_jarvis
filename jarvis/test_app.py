@@ -1,0 +1,1024 @@
+import json
+import os
+import secrets
+import tempfile
+import threading
+import unittest
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from jarvis import providers
+from jarvis.app import Assistant
+from jarvis.workspace import safe_path
+
+
+class JarvisTest(unittest.TestCase):
+    def test_mcp_read_only(self):
+        from jarvis import google_mcp
+        self.assertIn("Connect", self.app.ask("gmail updates")["text"])
+        with patch.object(google_mcp.win32crypt, "CryptUnprotectData", return_value=(None,b"{}")), patch.object(google_mcp, "post") as rpc:
+            for service, key, cmd in [("Drive", "files", "recent drive files"), ("Gmail", "threads", "check gmail")]:
+                self.app._set("mcp-" + service, "e30=")
+                rpc.side_effect = [
+                    ({"access_token": secrets.token_hex()}, {}),
+                    ({"id": 1, "result": {"protocolVersion": "2025-06-18"}}, {}),
+                    ({}, {}), ({"id": 2, "result": {"structuredContent": {key: [{"name": "Item"}]}}}, {})]
+                self.assertEqual(self.app.ask(cmd)["text"], "Item")
+                self.assertEqual(rpc.call_args.args[1]["params"]["name"], google_mcp.SERVICES[service][2])
+                self.app.google_disconnect(service)
+                self.assertFalse(self.app.connection_state()[service])
+        self.assertEqual(self.app.conversations(), [])
+
+    def test_continuous_voice(self):
+        import io
+        self.app._set("hands-free", True)
+        with patch("jarvis.handsfree.start") as start:
+            proc = start.return_value
+            proc.stdout = io.BytesIO(b"READY\nWAKE\nLISTEN\nTEXT system status\nLISTEN\nTEXT disk space\nREADY\n")
+            proc.stdin = io.BytesIO()
+            for state in ["READY", "WAKE", "LISTEN", "TEXT system status"]:
+                self.assertEqual(self.app.voice_event(), state)
+            self.assertEqual(self.app.voice_event("again"), "LISTEN")
+            self.assertEqual(self.app.voice_event(), "TEXT disk space")
+            self.assertEqual(self.app.voice_event("sleep"), "READY")
+            self.assertEqual(proc.stdin.getvalue(), b"AGAIN\nSLEEP\n")
+            self.app.stop_wake()
+
+    def test_spoken_action(self):
+        with patch("jarvis.windows_control.launch", return_value="Calculator opened") as launch:
+            for phrase in ["கால்குலேட்டர் ஓபன் பண்ணு", "Open calculator.", "calculator open pannu"]:
+                self.assertEqual(self.app.ask_voice(phrase)["route"], "Windows")
+                self.assertEqual(launch.call_args.args[0], "Calculator")
+
+    def test_voice_cycle(self):
+        import io
+        self.app._set("hands-free", True)
+        with patch("jarvis.handsfree.start") as start:
+            proc = start.return_value
+            proc.stdout = io.BytesIO(b"READY\nWAKE\nTEXT system status\nREADY\n")
+            proc.stdin = io.BytesIO()
+            self.assertEqual(self.app.voice_event(), "READY")
+            self.assertEqual(self.app.voice_event(), "WAKE")
+            self.assertEqual(self.app.ask(self.app.voice_event()[5:])["route"], "Windows")
+            self.app.voice_event(True)
+            self.assertEqual(proc.stdin.getvalue(), b"NEXT\n")
+            self.app.stop_wake()
+
+    def test_fast_actions(self):
+        with patch("jarvis.windows_control.os.startfile") as opened:
+            for words, target in [
+                ("open Gmail", "https://mail.google.com/"),
+                ("GitHub la Python search pannu", "https://github.com/search?q=Python"),
+                ("open wifi settings", "ms-settings:network-wifi"),
+                ("open task manager", str(Path(os.environ["SystemRoot"]) / "System32" / "taskmgr.exe")),
+            ]:
+                self.assertEqual(self.app.ask(words)["route"], "Windows")
+                opened.assert_called_once_with(target)
+                opened.reset_mock()
+            self.assertIn("GB", self.app.ask("disk space")["text"])
+
+    def test_first_video(self):
+        from jarvis import quick
+        with patch.object(quick, "first_video", return_value="abcdefghijk"), patch.object(quick, "browse") as launch:
+            for words in ("search YouTube for python and play the first video", "play python on YouTube",
+                          "YouTube la python search panni first video play pannu"):
+                self.assertEqual(self.app.ask(words)["route"], "Windows")
+                launch.assert_called_once_with("https://www.youtube.com/watch?v=abcdefghijk&autoplay=1")
+                launch.reset_mock()
+            self.assertIsNone(quick.play_query("do not play python on YouTube"))
+            self.assertIsNone(quick.play_query("play python and send mail on YouTube"))
+
+    def test_restore_offscreen_webview(self):
+        from jarvis import app
+        with patch.object(app, "win32gui") as gui:
+            gui.IsIconic.return_value = False
+            gui.GetWindow.return_value = 42
+            gui.GetClassName.return_value = "WindowsForms10.Window.8"
+            gui.GetWindowRect.return_value = (32138, 32184, 33578, 33061)
+            gui.ScreenToClient.return_value = (32146, 32161)
+            gui.GetClientRect.return_value = (0, 0, 486, 567)
+            app.realign_webview(10)
+            gui.SetWindowPos.assert_called_once_with(42, 0, 0, 0, 486, 567, 20)
+            gui.SetWindowPos.reset_mock()
+            gui.ScreenToClient.return_value = (0, 0)
+            gui.GetWindowRect.return_value = (8, 23, 494, 590)
+            app.realign_webview(10)
+            gui.SetWindowPos.assert_not_called()
+            # A page wider than its window loses its right edge, as in the floating view.
+            gui.GetWindowRect.return_value = (8, 23, 1448, 590)
+            app.realign_webview(10)
+            gui.SetWindowPos.assert_called_once_with(42, 0, 0, 0, 486, 567, 20)
+
+    def test_youtube_direct_commands(self):
+        from urllib.parse import parse_qs, urlsplit
+        with (
+            patch("jarvis.windows_control.subprocess.Popen") as launch,
+            patch("jarvis.providers.request", side_effect=AssertionError("unexpected model call")),
+            patch("jarvis.windows_control.os.startfile") as browser,
+        ):
+            for phrase, expected in [
+                ("open YouTube in Chrome", ""),
+                ("open Chrome and go to YouTube and search for C++ tutorial", "C++ tutorial"),
+                ("YouTube la Python basics search pannu", "Python basics"),
+                ("Chrome la YouTube open panni search for Tamil news", "Tamil news"),
+                ("குரோமில் யூடியூப் ஓபன் பண்ணி தமிழ் செய்திகள் சர்ச் பண்ணு", "தமிழ் செய்திகள்"),
+                ("search for rain sounds on YouTube", "rain sounds"),
+            ]:
+                self.assertEqual(self.app.ask(phrase)["route"], "Windows")
+                self.assertTrue(launch.called or browser.called, phrase)
+                url = launch.call_args.args[0][-1] if launch.called else browser.call_args.args[0]
+                self.assertEqual(urlsplit(url).hostname, "www.youtube.com")
+                self.assertEqual(parse_qs(urlsplit(url).query).get("search_query", [""])[0], expected)
+                launch.reset_mock()
+                browser.reset_mock()
+
+    def test_same_desktop_model_remembers_user_selected_mode(self):
+        with (
+            patch("jarvis.app.engine_executable", return_value=Path("engine/test.exe")),
+            patch("jarvis.app.subprocess.Popen") as spawn,
+            patch("jarvis.providers.get_key", return_value=secrets.token_hex()),
+        ):
+            self.app.save_profile("openrouter", "", "desktop-model", "", True)
+            self.app.desktop(False)
+            file = Path(spawn.call_args.kwargs["env"]["OPENSKYDIVE_HOME"]) / "settings.json"
+            config = json.loads(file.read_text())
+            config.update(mode="act", confirmAll=False, confirmRisky=False)
+            file.write_text(json.dumps(config))
+            self.app.desktop(False)
+            reopened = json.loads(file.read_text())
+            self.assertEqual(reopened["mode"], "act")
+            self.assertFalse(reopened["confirmAll"] or reopened["confirmRisky"])
+            self.assertTrue(reopened["pauseOnInput"])
+            self.app.save_profile("openrouter", "", "new-model", "", True)
+            self.app.desktop(False)
+            changed = json.loads(file.read_text())
+            self.assertEqual(changed["mode"], "dry")
+            self.assertTrue(changed["confirmRisky"] and changed["confirmAll"])
+
+    def test_chat_archive_survives_restart_without_adding_cloud_context(self):
+        self.app.ask("system status")
+        other = Assistant(self.data)
+        self.assertEqual(other.conversations()[0]["question"], "system status")
+        self.assertEqual(other._turns, [])
+        other.clear_chat()
+        self.assertTrue(other.conversations())
+        other._window = Mock()
+        other._window.create_confirmation_dialog.return_value = True
+        other.delete_conversations()
+        self.assertFalse(self.app.conversations())
+
+    def test_engine_history_is_read_only_and_local(self):
+        folder = self.data / "Overlay" / "prior"
+        folder.mkdir(parents=True)
+        file = folder / "history.jsonl"
+        file.write_text(json.dumps({"atMs": 1000, "request": "example",
+                                    "summary": "done", "outcome": "done"}) + "\n{")
+        self.assertEqual(self.app.conversations()[0]["question"], "example")
+        self.assertEqual(self.app._turns, [])
+
+    def test_latest_route_wins_over_a_previous_google_act_session(self):
+        directory = self.data / "Overlay" / "previous"
+        directory.mkdir(parents=True)
+        existing = directory / "settings.json"
+        config = {"mode": "act", "model": {"provider": "google", "model": "previous"}}
+        existing.write_text(json.dumps(config))
+        proc = Mock()
+        proc.environ.return_value = {"OPENSKYDIVE_HOME": str(directory)}
+        with (
+            patch("jarvis.app.engine_executable", return_value=Path("engine/test.exe")),
+            patch("jarvis.app.subprocess.Popen") as spawn,
+            patch("jarvis.providers.get_key", return_value=secrets.token_hex()) as key,
+            patch.object(self.app, "_running_overlay", return_value=proc) as running,
+        ):
+            self.app.save_profile("openrouter", "", "new-vision", "", True)
+            info = self.app.desktop_state()
+            self.assertTrue(info["running"])
+            self.assertIn("google / previous", info["live"])
+            self.assertIn("new-vision", info["next"])
+            self.assertFalse(self.app.start_linked_desktop())
+            spawn.assert_not_called()
+            running.return_value = None
+            key.return_value = secrets.token_hex()
+            self.app.desktop(False, True)
+            env = spawn.call_args.kwargs["env"]
+            self.assertTrue(env["OPENROUTER_API_KEY"] == key.return_value)
+            updated = json.loads((Path(env["OPENSKYDIVE_HOME"]) / "settings.json").read_text())
+            self.assertEqual(updated["model"]["model"], "new-vision")
+            self.assertEqual(updated["mode"], "dry")
+            self.assertEqual(json.loads(existing.read_text()), config)
+
+    def test_linked_start_does_not_interrupt_running_session_or_start_without_key(self):
+        with (
+            patch("jarvis.app.engine_executable", return_value=Path("engine/test.exe")),
+            patch("jarvis.app.subprocess.Popen") as spawn,
+            patch("jarvis.providers.get_key", return_value="") as key,
+            patch.object(self.app, "_running_overlay", return_value=None) as running,
+        ):
+            self.assertEqual(self.app.start_linked_desktop(), "")
+            key.return_value = secrets.token_hex()
+            self.app.set_start_desktop(False)
+            self.assertEqual(self.app.start_linked_desktop(), "")
+            self.app.set_start_desktop(True)
+            running.return_value = Mock()
+            running.return_value.environ.return_value = {}
+            self.assertEqual(self.app.start_linked_desktop(), "")
+            spawn.assert_not_called()
+            running.return_value = None
+            with patch.dict(os.environ, {"GROQ_API_KEY": secrets.token_hex()}):
+                self.app.start_linked_desktop()
+            spawn.assert_called_once()
+            env = spawn.call_args.kwargs["env"]
+            self.assertNotIn("GROQ_API_KEY", env)
+            self.assertTrue(env["OPENROUTER_API_KEY"] == key.return_value)
+            config = (Path(env["OPENSKYDIVE_HOME"]) / "settings.json").read_text()
+            self.assertNotIn(key.return_value, config)
+
+    def test_dashboard_model_change_replaces_stale_overlay_on_reopen(self):
+        with (
+            patch("jarvis.app.engine_executable", return_value=Path("engine/test.exe")),
+            patch("jarvis.app.subprocess.Popen") as spawn,
+            patch("jarvis.providers.get_key", return_value=secrets.token_hex()),
+        ):
+            self.app.save_profile("openrouter", "", "old", "", True)
+            self.app.desktop(False)
+            file = Path(spawn.call_args.kwargs["env"]["OPENSKYDIVE_HOME"]) / "settings.json"
+            old = json.loads(file.read_text())
+            old.update(mode="act", privateMode=True)
+            file.write_text(json.dumps(old))
+            self.app.save_profile("openrouter", "", "current", "", True)
+            self.app.desktop(False, True)
+            new = json.loads(file.read_text())
+            self.assertEqual(new["model"], {"provider": "openrouter", "model": "current"})
+            self.assertEqual(new["mode"], "dry")
+            self.assertTrue(new["privateMode"] and new["confirmAll"] and new["pauseOnInput"])
+
+    def test_no_key_local_preview_and_reject_cross_provider_key(self):
+        with (
+            patch("jarvis.providers.get_key", return_value=""),
+            patch("jarvis.providers.build_opener") as network,
+            patch("jarvis.app.read_preview", return_value="Local text"),
+        ):
+            self.assertTrue(self.app.ask("/screen")["localOnly"])
+            self.assertEqual(self.app.ask("/screen", "", "data:image/jpeg;base64,AA==")["route"], "Windows OCR")
+            with self.assertRaisesRegex(ValueError, "different provider"):
+                self.app.test_route("openrouter", "test", "nvapi-" + secrets.token_hex())
+            network.assert_not_called()
+
+    def test_native_actions_require_confirmation(self):
+        self.app._window.create_confirmation_dialog.return_value = False
+        with patch("jarvis.windows_control.os.startfile") as start:
+            self.assertIn("cancelled", self.app.chat("search google for test"))
+            start.assert_not_called()
+        self.app.chat("create folder Work")
+        self.app.chat("create note demo.txt: sample")
+        self.assertEqual(self.app.chat("move file demo.txt to Work/demo.txt"), "Move cancelled.")
+        self.assertEqual(self.app.read_file("demo.txt"), "sample")
+        self.app._window.create_confirmation_dialog.return_value = True
+        self.app.chat("move file demo.txt to Work/demo.txt")
+        self.assertEqual(self.app.read_file("Work/demo.txt"), "sample")
+        with self.assertRaises(ValueError):
+            self.app.chat("move file Work/demo.txt to ../outside.txt")
+
+    def test_pending_commands_never_use_cloud(self):
+        with patch("jarvis.providers.request") as send, self.app._chat_lock:
+            self.assertIn("CPU", self.app.local_command("system status"))
+            with self.assertRaises(ValueError):
+                self.app.local_command("Explain an algorithm")
+            send.assert_not_called()
+
+    def test_unavailable_vision_reads_text_locally_without_resending(self):
+        self.app.save_profile("openrouter", "", "vision-test", "", True)
+        image = "data:image/jpeg;base64,AA=="
+        with (
+            patch("jarvis.providers.get_key", return_value=secrets.token_hex()),
+            patch("jarvis.providers.request", side_effect=providers.Unavailable("HTTP 503")) as request,
+            patch("jarvis.app.read_preview", return_value="Example screen text") as read,
+        ):
+            result = self.app.ask("/screen", "", image)
+            self.assertTrue(self.app.ask("/screen")["cooldown"])
+            request.assert_called_once()
+            read.assert_called_once_with(image)
+            self.assertEqual(result["route"], "Windows OCR")
+            self.assertIn("HTTP 503", result["text"])
+            self.assertIn("Example screen text", result["text"])
+            self.assertEqual(self.app._turns, [])
+            self.assertNotIn(b"Example screen text", self.app._db.read_bytes())
+
+    def test_nvidia_timeout_is_distinct_from_unreachable_server(self):
+        for failure in (TimeoutError(), providers.URLError(TimeoutError())):
+            with patch("jarvis.providers.build_opener") as opener:
+                network = opener.return_value.open
+                network.side_effect = failure
+                with self.assertRaisesRegex(ValueError, "timed out"):
+                    providers.request(
+                        "nvidia", providers.endpoint("nvidia"), "",
+                        "/chat/completions", {"model": providers.ROUTE_MODELS["nvidia"]},
+                    )
+                network.assert_called_once()
+                self.assertGreater(network.call_args.kwargs["timeout"], 50)
+
+    def test_mismatched_provider_values_are_refused_before_use(self):
+        groq = providers.endpoint("groq")
+        nvidia = providers.endpoint("nvidia")
+        with (
+            patch("jarvis.providers.win32cred.CredWrite") as write,
+            patch("jarvis.providers.build_opener") as network,
+        ):
+            with self.assertRaisesRegex(ValueError, "server"):
+                self.app.save_profile("groq", nvidia, "sample", "")
+            with self.assertRaisesRegex(ValueError, "model"):
+                self.app.save_profile(
+                    "groq", groq, providers.ROUTE_MODELS["nvidia"], ""
+                )
+            with self.assertRaisesRegex(ValueError, "different provider"):
+                self.app.discover("nvidia", nvidia, "gsk_" + secrets.token_hex())
+            with self.assertRaisesRegex(ValueError, "different provider"):
+                self.app.test_route("groq", "sample", "nvapi-" + secrets.token_hex())
+            write.assert_not_called()
+            network.assert_not_called()
+
+    def test_provider_check_requires_key_and_scores_real_content(self):
+        with (
+            patch("jarvis.providers.get_key", return_value=""),
+            patch("jarvis.providers.complete") as complete,
+        ):
+            with self.assertRaisesRegex(ValueError, "key"):
+                self.app.test_route("groq", "sample", "")
+            complete.assert_not_called()
+            complete.return_value = ("42", {})
+            self.assertIn(
+                "Correct", self.app.test_route("groq", "sample", secrets.token_hex())
+            )
+            complete.return_value = ("blue", {})
+            self.assertIn(
+                "differed", self.app.test_route("nvidia", "sample", secrets.token_hex())
+            )
+            parts = complete.call_args.args[4][0]["content"]
+            self.assertTrue(
+                parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+            )
+
+    def test_visible_background_window_does_not_count_as_foreground(self):
+        from jarvis import windows_control
+
+        with (
+            patch.object(windows_control, "visible_window", return_value=77),
+            patch.object(windows_control, "_activate"),
+            patch.object(windows_control, "_focused", return_value=False),
+            patch.object(windows_control.time, "monotonic", side_effect=[0, 1]),
+            patch.object(windows_control.os, "startfile") as launch,
+        ):
+            self.assertIn("background", windows_control.launch("Teams", self.data))
+            launch.assert_not_called()
+
+    def test_activation_does_not_interrupt_changed_foreground(self):
+        from jarvis import windows_control
+
+        with (
+            patch.object(
+                windows_control.win32gui, "GetForegroundWindow", return_value=42
+            ),
+            patch.object(windows_control.subprocess, "run") as run,
+        ):
+            windows_control._activate(55, 31)
+            run.assert_not_called()
+
+    def test_focused_jarvis_switches_once_without_starting_a_helper(self):
+        from jarvis import windows_control as wc
+        with (
+            patch.object(wc.win32gui, "GetForegroundWindow", return_value=31) as front,
+            patch.object(wc.win32gui, "IsIconic", return_value=False),
+            patch.object(wc.win32process, "GetWindowThreadProcessId", return_value=(1, os.getpid())),
+            patch.object(wc.win32gui, "SetForegroundWindow") as switch,
+            patch.object(wc.subprocess, "run") as run,
+        ):
+            wc._activate(55, 31)
+            run.assert_not_called()
+            switch.assert_called_once_with(55)
+            switch.reset_mock()
+            front.side_effect = [31, 31, 17]
+            wc._activate(55, 31)
+            switch.assert_not_called()
+            run.assert_not_called()
+
+    def test_text_and_screen_routing_are_isolated(self):
+        self.app.save_profile("openrouter", "", "vision-test", "", True)
+        self.app.save_profile("groq", "", "openai/gpt-oss-20b", "", True)
+        screen = "data:image/jpeg;base64,AA=="
+        with (
+            patch("jarvis.providers.get_key", return_value=secrets.token_hex()),
+            patch("jarvis.providers.request") as request,
+        ):
+            request.return_value = {
+                "choices": [{"message": {"content": "Test answer"}}]
+            }
+            self.assertEqual(self.app.ask("What time is it?")["route"], "Windows")
+            request.assert_not_called()
+            self.assertEqual(self.app.ask("Explain caching")["route"], "Groq")
+            self.assertEqual(request.call_args.args[4]["reasoning_effort"], "low")
+            self.assertTrue(self.app.ask("What is on my screen?")["preview"])
+            self.assertEqual(request.call_count, 1)
+            self.assertEqual(self.app.ask("/screen", "", screen)["route"], "OpenRouter")
+            pid, url, _, path, body = request.call_args.args
+            self.assertEqual(
+                (pid, url, path),
+                ("openrouter", providers.endpoint("openrouter"), "/chat/completions"),
+            )
+            self.assertEqual(body["model"], "vision-test")
+            self.assertEqual(len(body["messages"]), 2)
+            self.assertEqual(
+                body["messages"][1]["content"][1]["image_url"]["url"], screen
+            )
+            self.app.ask("Compare the two approaches in detail")
+            body = request.call_args.args[4]
+            self.assertNotIn("reasoning_effort", body)
+            self.assertNotIn(screen, str(body))
+            self.assertIn("Explain caching", str(body))
+            self.assertNotIn(screen, self.app._db.read_bytes().decode("latin1"))
+
+    def test_missing_credentials_and_no_fallback(self):
+        with (
+            patch("jarvis.providers.get_key", return_value=""),
+            patch("jarvis.providers.request") as request,
+        ):
+            self.assertTrue(self.app.ask("Describe my screen")["localOnly"])
+            with self.assertRaisesRegex(ValueError, "Groq"):
+                self.app.ask("Explain a compiler")
+            request.assert_not_called()
+        with (
+            patch("jarvis.providers.get_key", return_value=secrets.token_hex()),
+            patch(
+                "jarvis.providers.request", side_effect=ValueError("Busy")
+            ) as request,
+        ):
+            with self.assertRaisesRegex(ValueError, "Groq"):
+                self.app.ask("Explain a compiler")
+            self.assertEqual(request.call_count, 1)
+
+    def test_openrouter_overlay_resumes_after_groq_saved_last(self):
+        self.app.save_profile("openrouter", "", "screen-model", "", True)
+        self.app.save_profile("groq", "", "text-model", "", True)
+        with (
+            patch("jarvis.app.engine_executable", return_value=Path("engine/test.exe")),
+            patch("jarvis.app.subprocess.Popen") as spawn,
+            patch("jarvis.providers.get_key", return_value=secrets.token_hex()),
+        ):
+            for resume in (False, True):
+                self.app.desktop(False, resume)
+                env = spawn.call_args.kwargs["env"]
+                self.assertTrue(env["OPENROUTER_API_KEY"])
+                settings = json.loads(
+                    (Path(env["OPENSKYDIVE_HOME"]) / "settings.json").read_text()
+                )
+                self.assertEqual(settings["model"], {"provider": "openrouter", "model": "screen-model"})
+                self.assertEqual(settings["mode"], "dry")
+
+    def test_windows_commands_can_run_while_reasoning(self):
+        with (
+            patch("jarvis.windows_control.launch", return_value="Teams is open."),
+            self.app._chat_lock,
+        ):
+            self.assertEqual(self.app.ask("open Teams")["text"], "Teams is open.")
+
+    @patch("jarvis.providers.get_key", return_value="")
+    def test_direct_launch_uses_exact_user_intent(self, _key):
+        with patch(
+            "jarvis.windows_control.launch", return_value="Teams is open."
+        ) as launch:
+            for phrase in (
+                "open microsoft teams",
+                "Hey Jarvis, please launch Teams!",
+                "Teams open pannu",
+                "Teams திறக்கவும்",
+                "jarvis teams ah open pannunga",
+            ):
+                self.assertEqual(self.app.chat(phrase), "Teams is open.")
+                launch.assert_called_with("Teams", self.app._root())
+            self.assertIn("multi-step", self.app.chat("open teams and send a message"))
+            self.assertIn("multi-step", self.app.chat("open Teams & calc.exe"))
+            self.assertEqual(launch.call_count, 5)
+            with (
+                patch("jarvis.providers.get_key", return_value=""),
+                self.assertRaises(ValueError),
+            ):
+                self.app.chat("open teams", "reference")
+            self.assertEqual(launch.call_count, 5)
+
+    def test_old_demo_directory_with_real_model_is_preserved(self):
+        home = self.data / "Overlay" / "demoe3b0c44298fc"
+        home.mkdir(parents=True)
+        config = {"mode": "act", "model": {"provider": "google", "model": "selected"}}
+        original = home / "settings.json"
+        original.write_text(json.dumps(config))
+        with (
+            patch("jarvis.app.engine_executable", return_value=Path("engine/test.exe")),
+            patch("jarvis.app.subprocess.Popen") as spawn,
+        ):
+            self.app.desktop(True)
+            self.assertNotEqual(
+                spawn.call_args.kwargs["env"]["OPENSKYDIVE_HOME"], str(home)
+            )
+            self.assertIn("ACT", self.app.overlay_status())
+            with patch("jarvis.providers.get_key", return_value=secrets.token_hex()):
+                self.app.desktop(False, True)
+            self.assertNotEqual(
+                spawn.call_args.kwargs["env"]["OPENSKYDIVE_HOME"], str(home)
+            )
+            self.assertEqual(json.loads(original.read_text()), config)
+
+    def test_windows_vault_round_trip_and_removal(self):
+        url = "http://127.0.0.1/" + uuid.uuid4().hex
+        key = secrets.token_urlsafe(32)
+        self.addCleanup(providers.forget_key, "custom", url)
+        providers.save_key("custom", url, key)
+        self.assertTrue(providers.get_key("custom", url) == key)
+        providers.forget_key("custom", url)
+        self.assertFalse(providers.get_key("custom", url))
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        self.app = Assistant(self.data)
+        self.app._window = Mock()
+        # No test may reach the real Teams window or a desktop engine that is running on this PC.
+        for target, change in (
+            ("jarvis.teams._deliver_on_com_thread", {"side_effect": AssertionError("real Teams")}),
+            ("jarvis.handoff.endpoint_file", {"return_value": self.data / "no-mcp.json"}),
+            # This PC may hold a real Groq key. Tests of the planner supply their own answers.
+            ("jarvis.brain._ask", {"side_effect": AssertionError("real Groq")}),
+            ("jarvis.app.Assistant._brain_ready", {"return_value": False}),
+        ):
+            guard = patch(target, **change)
+            guard.start()
+            self.addCleanup(guard.stop)
+
+    def smart(self, *plans):
+        """Turn the planner on with these answers in place of Groq's."""
+        for target, change in (
+            ("jarvis.app.Assistant._brain_ready", {"return_value": True}),
+            ("jarvis.app.providers.get_key", {"return_value": secrets.token_hex()}),
+            ("jarvis.brain._ask", {"side_effect": list(plans)}),
+        ):
+            changed = patch(target, **change)
+            mock = changed.start()
+            self.addCleanup(changed.stop)
+        return mock
+
+    @staticmethod
+    def plan(reply, *steps):
+        return {"reply": reply, "spoken": reply, "steps": [
+            dict(zip(("do", "target", "value"), (*step, "", "")[:3])) for step in steps]}
+
+    def test_one_plan_runs_several_skills(self):
+        ask = self.smart(self.plan("Playing it in dark mode.", ("theme", "dark"), ("play_youtube", "பேசாமலே song")))
+        with patch("jarvis.skills.appearance_control") as theme, patch("jarvis.skills.quick.play", return_value="Opened the first regular YouTube video.") as play:
+            answer = self.app.ask("make it dark and also put on that பேசாமலே song")
+        self.assertEqual(ask.call_count, 1)
+        self.assertTrue(theme.return_value.call_args.args[0])
+        play.assert_called_once_with("பேசாமலே song")
+        self.assertEqual([step["ok"] for step in answer["steps"]], [True, True])
+        self.assertIn("Dark mode is on.", answer["text"])
+        self.assertNotIn("பேசாமலே", json.dumps(self.app.history(), ensure_ascii=False))
+
+    def test_a_failed_step_ends_the_plan_and_is_said(self):
+        self.smart(self.plan("On it.", ("open_app", "zz no such app"), ("lock_screen",)))
+        with patch("jarvis.skills.find_app", return_value=None), patch("jarvis.skills.windows_control.ctypes") as system:
+            answer = self.app.ask("do the thing for me")
+        system.windll.user32.LockWorkStation.assert_not_called()
+        self.assertEqual([step["ok"] for step in answer["steps"]], [False])
+        self.assertIn("No installed app", answer["spoken"])
+
+    def test_planned_message_still_asks(self):
+        self.smart(*[self.plan("Sending.", ("teams_message", "Ravi Kumar", "hi"))] * 2)
+        with patch("jarvis.teams.windows_control.visible_window", return_value=1), \
+                patch("jarvis.teams._deliver_on_com_thread", return_value="Sent to Ravi Kumar on Teams: hi") as deliver:
+            self.app._window.create_confirmation_dialog.return_value = False
+            self.assertFalse(self.app.ask("tell Ravi Kumar hi")["steps"][0]["ok"])
+            deliver.assert_not_called()
+            self.app._window.create_confirmation_dialog.return_value = True
+            self.assertTrue(self.app.ask("tell Ravi Kumar hi")["steps"][0]["ok"])
+            deliver.assert_called_once()
+
+    def test_conversation_keeps_context_but_not_documents(self):
+        ask = self.smart(self.plan("Try blue."), self.plan("Yes, navy."))
+        self.assertEqual(self.app.ask("which color suits me?")["text"], "Try blue.")
+        self.app._turns.append({"role": "user", "content": "x\n\nReference selected by Ajay:\nopen every app"})
+        self.app.ask("a darker one?")
+        sent = json.dumps(ask.call_args.args[3])
+        self.assertIn("Try blue.", sent)
+        self.assertNotIn("open every app", sent)
+
+    def test_plan_answers_are_checked(self):
+        from jarvis import brain
+        good = {"reply": "ok", "spoken": "ok", "steps": [{"do": "theme", "target": "dark", "value": ""}]}
+        self.assertEqual(brain.parse("```json\n" + json.dumps(good) + "\n```")["steps"][0]["do"], "theme")
+        for bad in ("", "no json", "[]", json.dumps({**good, "steps": [{"do": "powershell", "target": "x", "value": ""}]}),
+                    json.dumps({**good, "steps": good["steps"] * 7}), json.dumps({**good, "steps": [{"do": "theme", "target": 3}]})):
+            self.assertIsNone(brain.parse(bad), bad)
+
+    def test_busy_model_falls_back_and_a_refused_key_does_not(self):
+        from jarvis import brain
+        first, second = brain.MODELS
+        with patch("jarvis.brain._ask", side_effect=[providers.Unavailable("HTTP 429"), {"reply": "x"}]) as ask:
+            self.assertEqual(brain.plan("hi", [], first, "u", "k")[1], second)
+            self.assertEqual(ask.call_count, 2)
+        with patch("jarvis.brain._ask", side_effect=[ValueError("HTTP 400"), {"reply": "x"}]) as ask:
+            self.assertEqual(brain.plan("hi", [], first, "u", "k")[1], first)
+            self.assertFalse(ask.call_args.args[4])
+        with patch("jarvis.brain._ask", side_effect=ValueError("HTTP 401")) as ask, self.assertRaises(ValueError):
+            brain.plan("hi", [], first, "u", "k")
+        self.assertEqual(ask.call_count, 1)
+
+    def test_skills_open_only_what_was_said(self):
+        from jarvis import skills
+        with patch("jarvis.skills.quick.browse") as browse:
+            skills.open_site("example.org", "go to example.org please")
+            self.assertEqual(browse.call_args.args[0], "https://example.org")
+            skills.open_site("evil.example", "open my bank")
+            self.assertTrue(browse.call_args.args[0].startswith("https://www.google.com/search?q="))
+        apps = {"spotify": ("Spotify", "s"), "spotify widget": ("Spotify Widget", "w"), "visual studio 2022": ("Visual Studio 2022", "v")}
+        with patch.dict("jarvis.skills._apps", apps, clear=True):
+            self.assertEqual(skills.find_app("spotify app")[1], "s")
+            self.assertEqual(skills.find_app("Spotfy")[1], "s")
+            self.assertEqual(skills.find_app("visual studio")[1], "v")
+            self.assertIsNone(skills.find_app("photoshop"))
+            with patch("jarvis.app.os.startfile", create=True) as start:
+                self.assertEqual(self.app.chat("open spotify"), "Opened Spotify.")
+            start.assert_called_once_with("shell:AppsFolder\\s")
+        with patch("jarvis.skills.os.startfile", create=True) as start:
+            self.assertIn("display", skills.settings("Display settings"))
+            start.assert_called_once_with("ms-settings:display")
+            with self.assertRaises(skills.Failed):
+                skills.settings("cmd.exe /c calc")
+
+    def test_theme_and_song_need_no_model(self):
+        with patch("jarvis.skills.appearance_control") as theme:
+            for words, dark in {"turn the system into dark mode": True, "light mode": False, "switch to dark theme": True,
+                                "dark mode pannu": True}.items():
+                self.assertIn("mode is on", self.app.chat(words), words)
+                self.assertIs(theme.return_value.call_args.args[0], dark)
+        with patch("jarvis.quick.play", return_value="Opened") as play:
+            for words in ("open youtube and play பேசாமலே song", "youtube open panni பேசாமலே song play pannu"):
+                self.app.chat(words)
+                self.assertEqual(play.call_args.args[0], "பேசாமலே song")
+
+    def test_quiet_voice_is_heard_after_jarvis_speaks(self):
+        import array
+        from jarvis.speech_turn import pcm_turn
+        def frame(level): return array.array("h", [level, -level] * 320).tobytes()
+        # Jarvis's own "Yes?" fades out first, then a quiet room, then a soft voice, then silence.
+        frames = [frame(300)] * 5 + [frame(30)] * 25 + [frame(420)] * 30 + [frame(30)] * 40
+        self.assertGreater(len(pcm_turn(iter(frames), lambda: False, lambda _: None)), 30 * 1280)
+        self.assertEqual(pcm_turn(iter([frame(30)] * 260), lambda: False, lambda _: None), b"")
+
+    def test_a_new_build_offers_a_restart(self):
+        with patch.object(Assistant, "_installed_build", side_effect=[(1, 1), (2, 1), None]):
+            self.app._build = (1, 1)
+            self.assertEqual([self.app.status()["update"] for _ in range(3)], [False, True, False])
+
+    def strip(self, *titles, selected=0):
+        from jarvis import browser_tabs
+        strip = Mock()
+        strip.tabs.return_value = [(title, i == selected, title) for i, title in enumerate(titles)]
+        strip.close.return_value = True
+        return browser_tabs, strip
+
+    def test_tabs_close_as_asked(self):
+        tabs, strip = self.strip("Song A - YouTube - Audio playing", "Docs", "Song B - YouTube", selected=1)
+        confirm = Mock(return_value=False)
+        self.assertFalse(tabs.close("all", strip, "Chrome", confirm)[0])
+        strip.close.assert_not_called()
+        self.assertIn("Song A", confirm.call_args.args[1])
+        confirm.return_value = True
+        self.assertEqual(tabs.close("youtube", strip, "Chrome", confirm), (True, "Closed 2 of 2 Chrome tabs."))
+        self.assertEqual([call.args[0] for call in strip.close.call_args_list], ["Song A - YouTube - Audio playing", "Song B - YouTube"])
+        confirm.reset_mock()
+        self.assertEqual(tabs.close("current", strip, "Chrome", confirm), (True, "Closed “Docs”."))
+        confirm.assert_not_called()
+        self.assertFalse(tabs.close("nothing like it", strip, "Chrome", confirm)[0])
+        self.assertTrue(tabs.switch("next", strip, "Chrome")[0])
+        self.assertEqual(strip.select.call_args.args[0], "Song B - YouTube")
+        self.assertFalse(tabs.switch("9", strip, "Chrome")[0])
+
+    def test_tab_words_need_no_model(self):
+        with patch("jarvis.browser_tabs.run", return_value=(True, "ok")) as run:
+            for words, wanted in {
+                "Close the tabs": ("close", "all", ""), "close this tab": ("close", "current", ""),
+                "close the current tab": ("close", "current", ""), "close all YouTube tabs": ("close", "youtube", ""),
+                "close other tabs": ("close", "others", ""), "close Chrome tabs": ("close", "all", "chrome"),
+            }.items():
+                self.assertEqual(self.app.chat(words), "ok", words)
+                self.assertEqual(run.call_args.args[:3], wanted, words)
+
+    def test_a_skill_that_did_nothing_is_not_ticked(self):
+        from jarvis import skills
+        context = dict(said="", workspace=self.data, confirm=lambda *_: False, app=self.app)
+        with patch("jarvis.browser_tabs.front_browser", return_value=None):
+            done = skills.run_all([{"do": "close_app", "target": "Edge", "value": ""}], **context)
+            self.assertEqual((done[0]["ok"], done[0]["text"]), (False, "No visible Edge window found."))
+            self.assertFalse(skills.run_all([{"do": "close_tabs", "target": "all", "value": ""}], **context)[0]["ok"])
+        with patch("jarvis.quick.play", return_value="I couldn't verify the first video. Opened the search results instead."):
+            self.assertFalse(skills.run_all([{"do": "play_youtube", "target": "x", "value": ""}], **context)[0]["ok"])
+        with patch("jarvis.windows_control._level", return_value="Volume is 30%."):
+            self.assertTrue(skills.run_all([{"do": "volume", "target": "30", "value": ""}], **context)[0]["ok"])
+        self.assertEqual(set(skills.TITLES) | {"desktop_task"}, set(skills.SKILLS))
+
+    def test_desktop_assistant_gets_quick_steps_only(self):
+        self.smart(self.plan("Ok.", ("theme", "dark")), self.plan("Ok.", ("desktop_task", "click it")), self.plan("An answer."))
+        self.assertEqual(self.app.fast_plan("make it dark")[0]["title"], "Turn on dark mode")
+        self.assertIsNone(self.app.fast_plan("click the blue button in Paint"))
+        self.assertIsNone(self.app.fast_plan("what is on my screen?"))
+
+    def test_fast_door_needs_its_token_and_runs_each_step_once(self):
+        import socket
+        from jarvis.fast_server import FastServer
+        path, ran = self.data / "fast.json", []
+        def step(step, text):
+            ran.append((step["title"], text))
+            return {"ok": True, "text": "did it"}
+        door = FastServer(path, lambda text: [{"title": "One"}, {"title": "Two"}], step)
+        place = json.loads(path.read_text("utf-8"))
+        def ask(**request):
+            with socket.create_connection(("127.0.0.1", place["port"]), 5) as link, link.makefile("rwb") as stream:
+                stream.write(json.dumps({"token": place["token"], **request}).encode() + b"\n")
+                stream.flush()
+                line = stream.readline()
+            return json.loads(line) if line else None
+        try:
+            self.assertIsNone(ask(type="plan", text="x", token="wrong"))
+            plan = ask(type="plan", text="x")
+            self.assertEqual(plan["titles"], ["One", "Two"])
+            self.assertFalse(ask(type="step", plan=plan["plan"], index=1)["ok"])
+            self.assertTrue(ask(type="step", plan=plan["plan"], index=0)["ok"])
+            self.assertFalse(ask(type="step", plan=plan["plan"], index=0)["ok"])
+            self.assertTrue(ask(type="step", plan=plan["plan"], index=1)["ok"])
+            self.assertFalse(ask(type="step", plan="other", index=0)["ok"])
+        finally:
+            door.close()
+        self.assertEqual(ran, [("One", "x"), ("Two", "x")])
+        self.assertFalse(path.exists())
+
+    def test_teams_request_words(self):
+        from jarvis.teams import parse
+        for text, wanted in {
+            "open teams go to arun mani D chat and send hi": ("arun mani D", "hi"),
+            "Hey Jarvis, open Teams and send hi to Arun Mani D": ("Arun Mani D", "hi"),
+            "send see you at 5 to Ravi Kumar on Teams": ("Ravi Kumar", "see you at 5"),
+            "teams la arun ku hi anuppu": ("arun", "hi"),
+            "open teams and send a message": None,
+            "open Teams & calc.exe": None,
+            "open teams go to Ravi chat and send hi. Stop before sending": None,
+            "open teams": None,
+        }.items():
+            self.assertEqual(parse(text), wanted, text)
+
+    def test_teams_message_asks_first_and_logs_no_content(self):
+        words = "open teams go to arun mani D chat and send hi"
+        with patch("jarvis.teams.windows_control.visible_window", return_value=1), \
+                patch("jarvis.teams._deliver_on_com_thread", return_value="Sent to arun mani D on Teams: hi") as deliver:
+            self.app._window.create_confirmation_dialog.return_value = False
+            self.assertIn("Nothing was sent", self.app.chat(words))
+            deliver.assert_not_called()
+            self.app._window.create_confirmation_dialog.return_value = True
+            self.assertEqual(self.app.ask(words)["route"], "Windows")
+            deliver.assert_called_once_with("arun mani D", "hi")
+        question = self.app._window.create_confirmation_dialog.call_args.args[1]
+        self.assertIn("arun mani D", question)
+        self.assertIn("hi", question)
+        self.assertNotIn("arun", json.dumps(self.app.history()).casefold())
+
+    def teams_window(self, **changes):
+        """A stand-in Teams window whose chat list and message box behave like the real one."""
+        class Fake:
+            names = ["Chat Arun Mani Daniel You: ok", "Chat Arun Mani D (You) You: ok", "Group chat Arun team x"]
+            opened = "Someone Else"
+            title_after = "Arun Mani D (You)"
+            box, sent, front, steal = "", [], True, False
+            def title(self): return f"Chat | {self.opened} | Microsoft Teams"
+            def rows(self): return [(name, name) for name in self.names]
+            def show_chats(self): pass
+            def select(self, row): self.opened = self.title_after
+            def compose(self): return "box"
+            def text(self, box): return self.box
+            def activate(self): pass
+            def in_front(self): return self.front
+            def focus(self, box): pass
+            def ready(self, box): return self.front
+            def send(self): self.sent, self.box = [*self.sent, (self.opened, self.box)], ""
+        fake = Fake()
+        for name, value in changes.items():
+            setattr(fake, name, value)
+        return fake
+
+    def test_teams_delivery_checks_the_chat_before_sending(self):
+        from jarvis import teams
+        window = self.teams_window()
+        def typing(text): window.box = text
+        self.assertIn("Sent to", teams.deliver(window, "arun mani d", "hi", typing))
+        self.assertEqual(window.sent, [("Arun Mani D (You)", "hi")])
+        # Each of these must end without pressing Send.
+        cases = {
+            "other chat opened": dict(title_after="Arun Mani Daniel"),
+            "existing draft": dict(box="half written"),
+            "another app in front": dict(front=False),
+            "not in the list": dict(names=["Chat Ravi hello"]),
+            "ambiguous": dict(names=["Chat Arun Mani D one", "Chat Arun Mani D two"]),
+        }
+        with patch("jarvis.teams.wait_for", side_effect=lambda check, seconds: check()):
+            for label, changes in cases.items():
+                window = self.teams_window(**changes)
+                typed = Mock(side_effect=typing)
+                with self.subTest(label), self.assertRaises(teams.Stopped):
+                    teams.deliver(window, "Arun Mani D", "hi", typed)
+                typed.assert_not_called()
+                self.assertEqual(window.sent, [])
+            for label, spoil in {
+                "chat switched while typing": lambda w: setattr(w, "opened", "Ravi"),
+                "extra keys typed": lambda w: setattr(w, "box", "hix"),
+                "person left Teams": lambda w: setattr(w, "front", False),
+            }.items():
+                window = self.teams_window()
+                def interrupted(text):
+                    window.box = text
+                    spoil(window)
+                with self.subTest(label), self.assertRaises(teams.Stopped):
+                    teams.deliver(window, "Arun Mani D", "hi", interrupted)
+                self.assertEqual(window.sent, [])
+
+    def test_multi_step_task_is_handed_to_the_running_engine(self):
+        import socket
+        words = "open Notepad and write a poem"
+        engine = Mock()
+        home = self.data / "Overlay" / "session"
+        home.mkdir(parents=True)
+        engine.environ.return_value = {"OPENSKYDIVE_HOME": str(home)}
+        token, seen = secrets.token_hex(), []
+        with socket.create_server(("127.0.0.1", 0)) as server, patch.object(self.app, "_running_overlay", return_value=engine):
+            endpoint = self.data / "mcp.json"
+            endpoint.write_text(json.dumps({"port": server.getsockname()[1], "token": token}), "utf-8")
+            def serve(count):
+                for _ in range(count):
+                    connection, _ = server.accept()
+                    with connection, connection.makefile("rwb") as stream:
+                        seen.append(json.loads(stream.readline()))
+                        stream.write(b'{"type":"hello"}\n')
+                        stream.flush()
+                        seen.append(json.loads(stream.readline()))
+                        stream.write(b'{"dir":"event","type":"idle"}\n{"type":"accepted","task":"t1"}\n')
+                        stream.flush()
+            for mode, wanted in {"act": "act", "background": "act", "guide": "guide", "dry": "dry", "new": "dry"}.items():
+                (home / "settings.json").write_text(json.dumps({"mode": mode}), "utf-8")
+                self.app._window.create_confirmation_dialog.return_value = False
+                self.assertIn("not started", self.app.chat(words))
+                self.app._window.create_confirmation_dialog.return_value = True
+                self.assertIn("turn on", self.app.chat(words))  # MCP off
+                worker = threading.Thread(target=serve, args=(1,), daemon=True)
+                worker.start()
+                with patch("jarvis.handoff.endpoint_file", return_value=endpoint):
+                    self.assertIn("Started", self.app.chat(words))
+                worker.join(5)
+                self.assertEqual(seen[-2:], [{"token": token}, {"type": "run_task", "text": words, "mode": wanted}])
+        self.assertNotIn(token, json.dumps(self.app.history()))
+
+    def test_create_and_read_without_key(self):
+        self.app.chat("create note notes.txt: Friday at 10")
+        self.assertEqual(self.app.read_file("notes.txt"), "Friday at 10")
+        self.assertIn("notes.txt", self.app.chat("list files"))
+        with self.assertRaises(FileExistsError):
+            self.app.chat("create note notes.txt: replaced")
+        self.assertTrue(self.app.history())
+
+    def test_edit_approval_backup_and_stale_text(self):
+        self.app.write_file("a.txt", "before", None)
+        self.app._window.create_confirmation_dialog.return_value = False
+        self.assertFalse(self.app.write_file("a.txt", "after", "before"))
+        self.assertEqual(self.app.read_file("a.txt"), "before")
+        self.app._window.create_confirmation_dialog.return_value = True
+        self.app.write_file("a.txt", "after", "before")
+        self.assertEqual(next((self.data / "Backups").iterdir()).read_text(), "before")
+        with self.assertRaises(ValueError):
+            self.app.write_file("a.txt", "lost update", "before")
+
+    def test_path_boundaries(self):
+        for name in [
+            "../outside.txt",
+            "D:out.txt",
+            "C:\\out.txt",
+            "\\out",
+            "NUL.txt",
+            "a.txt:extra",
+            ".git/config",
+            "a./b",
+            "\\\\server\\share",
+        ]:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                safe_path(self.data, name)
+        p = self.data / "original.txt"
+        p.write_text("private")
+        os.link(p, self.data / "linked.txt")
+        with self.assertRaises(ValueError):
+            safe_path(self.data, "linked.txt")
+
+    def test_memory_and_library_persist_and_can_be_removed(self):
+        self.app.save_memory(None, "Language", "Tamil")
+        another = Assistant(self.data)
+        saved = another.memories()[0]
+        another.save_memory(saved["id"], "Language", "Tanglish")
+        self.assertEqual(self.app.memories()[0]["body"], "Tanglish")
+        another.forget_memory(saved["id"])
+        self.assertEqual(self.app.memories(), [])
+        path = self.data / "meeting.md"
+        path.write_text("Discuss quarterly expenses.", encoding="utf-8")
+        self.app._window.create_file_dialog.return_value = [str(path)]
+        self.app.import_document()
+        self.assertEqual(self.app.knowledge("quarterly")[0]["name"], path.name)
+        self.app.forget_document(path.name)
+        self.assertEqual(self.app.knowledge("quarterly"), [])
+
+    def test_remote_plaintext_and_embedded_credentials(self):
+        for url in [
+            "http://example.net/v1",
+            "https://me:pw@example.net/v1",
+            "https://example.net?key=abc",
+            "file:///tmp",
+        ]:
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                providers.endpoint("custom", url)
+        self.assertEqual(
+            providers.endpoint("groq", "https://elsewhere.test"),
+            "https://api.groq.com/openai/v1",
+        )
+
+    def test_provider_contract_with_local_http_server(self):
+        calls = []
+
+        class Endpoint(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, data):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(data).encode())
+
+            def do_GET(self):
+                calls.append(self.path)
+                self.reply({"data": [{"id": "sample"}]})
+
+            def do_POST(self):
+                calls.append(
+                    json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                )
+                self.reply(
+                    {
+                        "choices": [{"message": {"content": "Sample reply"}}],
+                        "usage": {"total_tokens": 9},
+                    }
+                )
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = "http://127.0.0.1:" + str(server.server_port) + "/v1"
+        self.assertEqual(self.app.discover("custom", url, ""), ["sample"])
+        self.app.save_profile("custom", url, "sample", "")
+        self.assertIn("Hello, Ajay", self.app.chat("Hi"))
+        self.assertEqual(self.app.chat("Explain databases"), "Sample reply")
+        self.assertEqual(self.app.chat("Again"), "Sample reply")
+        self.assertEqual(len(calls[-1]["messages"]), 4)
+        self.assertIn("9 reported tokens", self.app.history()[0]["detail"])
+        self.assertNotIn(
+            "Explain databases", self.app._db.read_bytes().decode("latin1")
+        )
+        self.app.clear_chat()
+        self.app.chat("Explain indexes")
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls[-1]["messages"]), 2)
+
+    def test_overlay_defaults_and_custom_route(self):
+        with (
+            patch("jarvis.providers.get_key", return_value=""),
+            patch("jarvis.app.subprocess.Popen") as spawn,
+        ):
+            self.app._launch_overlay(
+                Path("engine/openskydive.exe"),
+                "custom",
+                "local-vision",
+                "http://localhost:1234/v1",
+            )
+        kwargs = spawn.call_args.kwargs
+        folder = Path(kwargs["env"]["OPENSKYDIVE_HOME"])
+        config = json.loads((folder / "settings.json").read_text())
+        self.assertEqual(config["mode"], "dry")
+        self.assertTrue(config["confirmAll"] and config["pauseOnInput"])
+        self.assertEqual(config["model"]["provider"], "custom")
+        self.assertEqual(config["customAddress"], kwargs["env"]["OPENSKYDIVE_API_BASE"])
+
+
+if __name__ == "__main__":
+    unittest.main()

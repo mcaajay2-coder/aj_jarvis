@@ -303,6 +303,8 @@ async def _run(args, redactor: Redactor) -> None:
     session.use_browser(page_opener(sys.platform))
     session.use_hide(app_hide_for(sys.platform))
     session.use_switch(app_switch_for(sys.platform))
+    from .jarvis_fast import install as install_jarvis_fast
+    install_jarvis_fast(session)
     session.use_window_size(sizes := window_size_for(sys.platform))
     session.use_window_pair(window_pair_for(sys.platform, sizes))
     session.use_weather(weather.configured(os.environ, lambda: datetime.now(timezone.utc)))

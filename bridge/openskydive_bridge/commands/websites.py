@@ -152,7 +152,69 @@ def _search_words(heard: re.Match[str]) -> str | None:
     return query
 
 
+_YT = r"(?:you ?tube|யூடியூப்|யூடியுப்|யூ டியூப்)"
+_CHROME = r"(?:(?:google )?chrome|குரோமில்|க்ரோமில்|குரோம்|க்ரோம்)"
+_OPEN_WORD = r"(?:open|ஓப்பன்|ஓபன்)"
+_DO = r"(?:pannu(?:nga)?|panni|பண்ணு(?:ங்க)?|பண்ணி|செய்(?:யவும்)?)"
+_FIND_WORD = r"(?:search|சர்ச்|தேடு|தேடவும்)"
+_YT_CLAUSE = re.compile(
+    rf"^(?:(?:{_OPEN_WORD} )?{_CHROME}(?: ?(?:la|ல|ல்))?(?: {_OPEN_WORD} {_DO})?(?:,? (?:and |then )?(?:go to |open )?))?"
+    rf"(?P<open>(?:open(?: up)?|go to|visit) )?{_YT}(?: ?(?:la|ல|ல்|இல்))?"
+    rf"(?: (?:in|on) {_CHROME})?"
+    rf"(?P<after> {_OPEN_WORD}(?: {_DO})?| திற(?:க்கவும்|ந்து)?)?"
+    rf"(?:,? (?:and then |and |then )?(?P<tail>.+))?$", re.I,
+)
+
+
+def youtube_command(text: str) -> str | None:
+    """Translate one explicit YouTube request into the existing guarded site grammar."""
+    if len(text) > 550 or "\n" in text or "\r" in text:
+        return None
+    said = " ".join(text.split()).rstrip(".?!")
+    said = re.sub(r"^(?:(?:hey )?(?:aj )?jarvis[ ,]+)?(?:(?:can|could|would) you )?(?:please )?", "", said, flags=re.I)
+    said = re.sub(r" please$", "", said, flags=re.I)
+    if not re.search(_YT, said, re.I):
+        return None
+    said = re.sub(rf"^(?:open |launch ){_CHROME}(?:,? and|,| then) (?=search )", "", said, flags=re.I)
+    said = re.sub(rf" in {_CHROME}$", "", said, flags=re.I)
+    heard = _YT_CLAUSE.fullmatch(said)
+    if heard:
+        tail = heard["tail"]
+        if not tail:
+            if heard["open"] or heard["after"] or re.match(r"open |go to ", said, re.I):
+                return "open YouTube"
+            return None
+        match = re.fullmatch(rf"{_FIND_WORD}(?: for| {_DO})?[: ]+(.+)", tail, re.I)
+        if not match:
+            match = re.fullmatch(rf"(.+?) {_FIND_WORD}(?: {_DO})?", tail, re.I)
+    else:
+        match = re.fullmatch(rf"search (?:on )?{_YT}(?: for)? (.+)", said, re.I)
+        if not match:
+            match = re.fullmatch(rf"(?:search for|look up|search) (.+?) on {_YT}", said, re.I)
+    if not match:
+        return None
+    words = match[1].strip()
+    if not words or words.lower() == "for" or re.search(
+        r"\b(?:pannu|panni|apram|vendam|venam|pannunga)\b|வேண்டாம்|பண்ண|அடுத்து|திறந்து|பிறகு|செய்து|[;&]\s*(?:open|play|send)", words, re.I
+    ):
+        return None
+    return "search YouTube for " + words
+
+
+def _chrome_default() -> bool:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice") as key:
+            return winreg.QueryValueEx(key, "ProgId")[0].startswith("ChromeHTML")
+    except (ImportError, OSError):
+        return False
+
+
 def destination(sentence: str, original: str, chinese: bool) -> Page | None:
+    if canonical := youtube_command(sentence):
+        if not re.search(_CHROME, sentence, re.I) or _chrome_default():
+            sentence = canonical
     if heard := _OPEN.fullmatch(sentence):
         host = _group(heard, "host").casefold()
         if host and (not host.isascii() or host not in original.lower()):

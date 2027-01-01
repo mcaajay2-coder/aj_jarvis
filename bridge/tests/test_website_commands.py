@@ -303,3 +303,21 @@ async def test_short_pairs_remain_searchable() -> None:
     assert not app.planner.queries
     assert pages == ["https://www.google.com/search?q=rock+and+roll", "https://www.bing.com/search?q=salt+%26+pepper",
                      "https://www.google.com/search?q=Pride+and+Prejudice"]
+
+
+@pytest.mark.parametrize("words", [
+    "open Chrome and search YouTube for Python",
+    "Chrome la YouTube open panni Python search pannu",
+    "குரோமில் யூடியூப் ஓபன் பண்ணி Python சர்ச் பண்ணு",
+])
+def test_direct_youtube_search(words, monkeypatch):
+    monkeypatch.setattr("openskydive_bridge.commands.websites._chrome_default", lambda: True)
+    assert opened(words) == "https://www.youtube.com/results?search_query=Python"
+
+
+@pytest.mark.parametrize("words", [
+    "don't open YouTube", "open YouTube and search cats and play the first video",
+    "open YouTube in incognito", "YouTube la cats search panna vendam",
+])
+def test_skip_ambiguous_youtube(words):
+    assert opened(words) is None

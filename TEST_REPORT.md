@@ -1,0 +1,119 @@
+# AJ JARVIS verification
+
+## Browser tabs and the floating assistant's fast path
+
+All 57 dashboard tests and 13 new bridge tests passed, with 545 neighbouring bridge tests (3 skipped). The patched engine session also ran under the bundled Python with a stand-in Jarvis: a two-step request finished with no desktop model call, and Dry run and confirm-every-step never reached Jarvis. Reading six real Chrome tabs took 0.86 seconds in one run. No real tab was closed and no real floating-assistant request was run.
+
+In 20 earlier local runs with a model call, 868 of 1,666 seconds went to the desktop model, 340 to screen steps and 210 to pauses.
+
+## Planner, voice and redesign
+
+All dashboard tests passed. They cover the planner, its fallback model, skill limits, the theme and song rules, quiet voices after Jarvis speaks, and confirmation of planned messages. The local listening loop ran in Windows PowerShell with a stand-in recognizer: noise no longer ends a turn. Seven views of the page were rendered in headless Edge with a stand-in API.
+
+An early version of one test reached Groq with the saved key and the text “open Notepad and write a poem”. Tests now block that. Not run: a real microphone turn, planning accuracy and speed on live Groq, and each skill on the real desktop.
+
+## Direct Teams messages and task handoff
+
+All 42 dashboard tests passed. They use a stand-in Teams window and a loopback socket, so no test reaches the real Teams or a running engine. On the installed Teams, without typing, Jarvis found 25 chat rows, matched the user's own chat once and read the message box. A full row scan took 0.57 seconds and the message box 0.79 seconds, one run each.
+
+Writing to the Teams box through UI Automation had no effect, so Jarvis types into it instead. Typing and pressing Send in the real Teams were not run. The handoff to a real engine was not run because its MCP switch is off. scripts/test.sh was not run: only the dashboard, its packaging script and documents changed.
+
+## Shared desktop settings
+
+The dashboard source is local to the AJ Jarvis worktree and absent from main. Before the repair, the new regression test failed on the local baseline because reopening a session reused the previous model. The current tests simulate process launches and credential rotation. They do not submit desktop content or run an Act task.
+
+| Check | Result |
+| --- | --- |
+| `.venv/Scripts/python.exe -m unittest jarvis.test_app` | 26 passed |
+| `node --check jarvis/ui.js`, `npx tsc --noEmit`, `git diff --check` | All exited successfully with no diagnostics |
+| `npx vitest run tests/welcomeView.test.ts tests/plansNotYet.test.ts` | 101 passed |
+| `bridge/.venv/Scripts/python.exe -m pytest -q bridge/tests/test_model_config.py` | 87 passed, 13 skipped |
+| `.venv/Scripts/python.exe .local/unified-smoke.py` | Packaged startup preference, route selection, generated-image OCR, volume, brightness and status passed |
+| `.local/install-unified.ps1` | Installed files matched the build. Verified the current Google and next OpenRouter session labels with the original overlay still running. |
+
+The full scripts/test.sh suite was not repeated for this dashboard-only change. Earlier on this Windows machine the full overlay run left four timing failures and a settings snapshot mismatch after focused reruns. Full bridge and build-script runs were stopped for runtime, and two redaction timing checks failed. Cargo test and Clippy were unavailable without Cargo. CI-only actionlint, Jiuwen, driver patch tests, Linux Xvfb replay, Linux remote safety, macOS WebKit and macOS live checks were not run for this dashboard change. No live provider switch or real desktop task was attempted because the existing Act session was kept intact.
+
+## Provider repair
+
+All 18 regression tests passed. An isolated packaged dashboard switched rapidly between Groq and NVIDIA and saved, read and removed a temporary Windows credential. The installed executable matched the tested build.
+
+Groq had a saved key paired with an NVIDIA model. After correcting the profile to `openai/gpt-oss-20b`, two live arithmetic checks returned the expected answer in 0.61 and 0.68 seconds. NVIDIA had no saved key, so authenticated vision inference remains unverified. These results supersede the initial setup checks below.
+
+## Windows control and provider checks
+
+The updated dashboard passed 17 regression tests. Windows confirmation now checks the foreground window and recognizes the Calculator app inside its Windows host. An existing application in the background gets a separate status. The dashboard uses the bridge's guarded activation helper, which skips the request if focus changed during startup.
+
+For each of the following commands the WebView2 test submitted the prompt and independently checked the Windows foreground process. The checks used actual installed applications. No messages were sent.
+
+In a separate installed-build check, Windows denied a background activation request and the dashboard accurately reported that Teams stayed in the background. Repeating from the focused dashboard brought Teams to the foreground in 4.97 seconds. The five runs below used the source dashboard. Windows can still decline a foreground request.
+
+| Command | Observed foreground | Elapsed |
+| --- | --- | ---: |
+| Open Calculator | Calculator | 5.73 s |
+| Open Microsoft Teams | Teams | 1.84 s |
+| Switch to Calculator | Calculator | 0.64 s |
+| Hey Jarvis, please open Notepad | Notepad | 4.73 s |
+| Teams open pannu | Teams | 1.23 s |
+
+These five trials had a median of 1.84 s. They include UI rendering and polling. The preceding run reported background windows on four of five attempts. A separate run verified ten temporary note writes, ten file listings, ten system status responses and ten date/time responses. Median backend times were 49.60, 19.13, 33.38 and 0.15 ms respectively. File content was checked on disk. The status check compared total RAM and the date check compared the local date.
+
+No Groq or NVIDIA credential was available during setup. The Groq model catalogue returned HTTP 401 to an unauthenticated request. NVIDIA returned 33 public models, including the updated suggested vision model. Neither check establishes authenticated inference. The **Test model** action tests a live model with synthetic content when a key is available.
+
+## Automatic routing update
+
+All 14 dashboard tests passed. The new tests cover Groq reasoning effort and context, NVIDIA image payload isolation, offline Windows commands during a pending model request, missing credentials, provider failures, and resuming NVIDIA after saving Groq. A WebView2 smoke test with simulated providers and a generated test image exercised both discarding and submitting a preview. The discard path made zero additional API calls.
+
+Median backend dispatch times over 30 local calls were 0.008 ms for a greeting, 0.025 ms for the local time and 33.149 ms for system status. These measurements exclude window rendering, app startup and network calls. Cloud speed and accuracy require live account testing.
+
+## Earlier baseline
+
+Tests ran on the Windows x64 project machine with Python 3.12.10, Node 24.15.0 and the openSkydive v0.3.4 release.
+
+| Check | Result |
+| --- | --- |
+| Dashboard regression suite | All 10 tests passed with `.venv\Scripts\python.exe -m unittest jarvis.test_app -v`. Covers offline note creation, readback, overwrite refusal, diff approval and cancellation, backups, stale edits, Windows path boundaries, persisted memory, searchable imports, provider routing, exact launch intent and recovery of a real overlay profile stored in the original demo folder. |
+| Local application launch | Before the change the dashboard returned no command match for “open microsoft teams”. The new Windows route launched Teams and detected its window in 1.02 seconds in one run. This measures window visibility, not readiness of individual chats. |
+| Windows Credential Manager | A disposable credential passed the save, lookup and removal round trip. The test generates its value at runtime. |
+| Provider contract | A loopback HTTP fixture served model discovery and two chat turns, including prior context and usage metadata. Starting a new chat cleared prior context. |
+| Office imports | A DOCX paragraph, a PowerPoint slide title and an Excel cell were extracted from newly created documents and checked against their original text. |
+| Dashboard interaction | The WebView2 UI smoke test sent a create-note command through the composer, read the success reply and opened Workspace, AI providers, Computer control, Personal memory, Knowledge and Activity. |
+| Native engine | The release checksum matched `ef45e45d9e42da41e360bbaa99d829bff3429052ce8a0055db65611c5224b66f`. With the demo profile, the bundled `--doctor --json` reported model, model key and agent runtime OK. The optional PyTorch accelerator was off. The bridge's key-free dry-run script emitted four step events followed by `done`. |
+| Packaging | Built with PyInstaller in windowed onedir mode. The packaged executable opened a native window and Windows UI Automation found the dashboard greeting. |
+| Source overlay build | `npm.cmd ci` and `npm.cmd run build` passed, including TypeScript checking and Vite production bundling. |
+| Upstream UI tests | The full Vitest run had 2,868 passes and six failures. The two targeted provider-list snapshots were regenerated and inspected. They add only the three new provider names. A repeat of the 25 screen tests had 21 passes, three 30-second bar-render timeouts, and one settings snapshot timing mismatch. |
+| Upstream Python bridge | The focused model configuration, protocol, permissions, input arbitration and redaction suites had 646 passes, 13 skips and three redaction timing failures. Two timing failures persisted on a dedicated redaction rerun. The full upstream bridge run was stopped at 5% and has no overall result. |
+| Upstream build scripts | `py -3.12 -m unittest discover -s scripts/tests` ran 235 cases with 21 errors and 50 skips. License-fixture setup invokes Cargo, which is absent on this machine. |
+| Rust | Cargo tests and Clippy were unavailable. The packaged application uses the published Windows engine. |
+
+Live cloud inference, live model-controlled clicks, and spoken recognition with Ajay's microphone were not exercised. The shipped build can use a provider after the user selects an accessible model and supplies any required key. The mock HTTP test does not measure external provider compatibility, account access, quota, or multilingual speech accuracy.
+
+
+## Direct YouTube search on Windows
+
+The added regression test failed against the prior local dashboard. The dashboard is absent from upstream main. After the change the following checks ran.
+
+- `.venv/Scripts/python.exe -m unittest jarvis.test_app` ran 31 tests, OK.
+- From bridge, `.venv/Scripts/python.exe -m pytest -q tests/test_website_commands.py` printed 331 passed, 3 skipped (platform-specific cases).
+- `.venv/Scripts/python.exe .local/yt-live.py` matched both Chrome tab titles via Assistant.ask with model requests disabled. The second window was in the background. These runs checked titles only, without testing playback, speech recognition or full page rendering.
+- `bridge/.venv/Scripts/python.exe qa/release/speed_profile.py --out YouTube-speed.html Direct=.local/yt-profile` produced [the profile](YouTube-speed.html). Two direct searches, no instrumented prior version. Different queries and browser state make the timing difference inconclusive. There is no measured speedup ratio.
+- `.venv/Scripts/pyinstaller.exe --noconfirm --distpath build/youtube --workpath build/yt-work "AJ JARVIS.spec"` built successfully. The first packaged startup exposed missing spoken JSON data. Copied the two files into the staged build and updated both packaging definitions. `.venv/Scripts/python.exe .local/yt-smoke.py` then printed PASS for packaged shared history, memory, startup preference, OpenRouter selection, synthetic local OCR, volume, brightness and status. Installed files verified by SHA-256. The full installer was not regenerated after copying the data. `git diff --check` printed no issues.
+- No new full scripts/test.sh run. The focused Python suites covered changed code. Earlier full bridge run stopped early, Vitest had timeouts and a snapshot failure, and Cargo was unavailable. No new cloud inference, live advanced overlay task, microphone, cross-platform or additional window switching tests for this search change. The already running apps were left open as their idle state could not be verified.
+
+## Installed Windows UI verification after restart
+
+Restarted AJ JARVIS and openSkydive. The first two searches opened matching Chrome titles. The original observer expected chrome.exe while the UI returned Chrome, so the first dashboard timing was discarded. Minimize and restore exposed an off-screen WinForms child. Added a regression case for the observed displacement and rebuilt the dashboard. Alt + Space from Chrome restored visible chat and accepted typing after minimizing.
+
+- `.venv/Scripts/python.exe -m unittest jarvis.test_app` ran 32 tests, OK. The new case failed before the repair. `git diff --check` was clean.
+- `.venv/Scripts/pyinstaller.exe --noconfirm --distpath build/restore --workpath build/yt-work "AJ JARVIS.spec"` printed Build complete. Installed EXE hash verified.
+- `bridge/.venv/Scripts/python.exe qa/release/speed_profile.py --out YouTube-installed.html Dashboard=.local/yt-installed/Dashboard Floating=.local/yt-installed/Floating` generated [the installed profile](YouTube-installed.html). Each mode has one final run. The Windows route duration is rounded from the app display. Elapsed time includes UI automation and Chrome title polling. The remainder is unattributed. Searches differed, so the gap cannot establish a speed advantage. No playback or separate advanced overlay commands tested. No repeat of the full upstream suites described above for this Windows-only dashboard change.
+
+## Quick actions, video and voice
+
+The initial two new tests reported one failure and one error before implementation. After implementation the following checks ran.
+
+- `.venv/Scripts/python.exe -m unittest jarvis.test_app` printed 36 tests, OK. Included an isolated, simulated Google MCP handshake and tool calls, disconnected-state handling, synthetic voice events, local actions and first video parsing.
+- `node --check jarvis/ui.js` and `git diff --check` produced no diagnostics. PyInstaller with `--distpath build/agent --workpath build/yt-work "AJ JARVIS.spec"` completed. Installed executable and UI hashes verified.
+- Dashboard checked free space and opened a Python tutorial. Alt + Space showed the shared thread. Tanglish GitHub search returned FastAPI repositories. Floating chat opened an Excel tutorial. Both YouTube players started advertising. The title was observed before the actual tutorial, so this does not verify the first frame of the lesson. Browser UI inspection timed out once before screenshot verification.
+- `bridge/.venv/Scripts/python.exe qa/release/speed_profile.py --out Jarvis-playback.html Dashboard=.local/first-video/Dashboard Floating=.local/first-video/Floating` produced [the installed playback profile](Jarvis-playback.html). One run per mode. Lookup and launch times are rounded UI readings. Remaining time includes polling and Chrome title detection. Different videos, ads and browser state mean the difference could be noise. There was no earlier first-video feature to compare.
+- `.venv/Scripts/python.exe .local/test-speech.py` returned READY, WAKE and TEXT What time is it from synthetic Windows WAV input. `.venv/Scripts/python.exe .local/speech-flow.py` printed PASS for synthetic wake, question, Windows answer and speech synthesis. The installed microphone listener reported ready and the Windows Run entry was verified. Playing synthetic speech through the PC speaker did not trigger an observed turn. User microphone accuracy and the next Windows login have not been verified. The PC was not rebooted.
+- The Apps UI showed both connections. No OAuth client was supplied, so no live Google login or data retrieval. No full upstream rerun, cross-platform suite, live desktop agent or cloud reasoning run for this Windows dashboard change. Prior full-suite limitations are recorded above.

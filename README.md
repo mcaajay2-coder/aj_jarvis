@@ -1,3 +1,83 @@
+# AJ JARVIS
+
+AJ JARVIS is Ajay's personal Windows assistant. Open **Start AJ JARVIS.cmd** in this folder, or run **release\AJ JARVIS\AJ JARVIS.exe**. The packaged app includes the native openSkydive desktop engine.
+
+Try **Open Chrome and search YouTube for Python** or **YouTube la Python search pannu** in dashboard chat or Alt + Space. Jarvis opens the results directly. The desktop engine also recognizes short requests when Chrome is the default browser. Quit both apps and reopen AJ JARVIS after updating.
+
+## Direct actions and hands-free use
+
+Use **Alt + Space** or Assistant. Try **open Gmail**, **GitHub la Python search pannu**, **open WiFi settings**, **battery level**, **disk space**, **open Task Manager**, or **search YouTube for Python loops and play the first video**. Playback uses the first standard video in a public search. Signed-in results may differ. Ads, browser playback settings and sign-in requirements still apply.
+
+In **Voice**, choose **Enable at sign-in**. Say **Hey Jarvis**, wait for **Yes?**, then speak. After each reply, ask another question or give a Windows command without repeating the wake phrase. Pause for ten seconds, say **Stop listening** or **போதும்**, or click **End conversation** to return to wake-only mode. **Skip reply** stops speech so you can speak again. Windows recognition uses the installed language. Enable **Tamil & English · Groq Whisper** in Voice for multilingual transcription. This sends speech after wake and each follow-up to Groq. The installed voice reads English, with Tamil text on screen for Tamil answers. Anyone within hearing distance can trigger it. Close minimizes while listening is enabled. **Quit Jarvis** ends this session. **Disable & stop** also removes future automatic starts.
+
+In **Apps**, use **Connect Gmail** and **Connect Drive** separately. In your Google Cloud project, configure OAuth consent and a Desktop app client, enable the corresponding Workspace APIs and MCP services, and choose the downloaded Desktop OAuth JSON in Jarvis. Use your account as a test user when required. Never paste secrets into chat. See [Google's MCP guide](https://developers.google.com/workspace/guides/mcp-server-tools). Try **gmail updates** or **recent drive files** after sign-in. The Apps page refreshes every five minutes while open. Disconnect locally and revoke the app in Google Account permissions to remove remote grants.
+
+## First run
+
+**Automatic routing** is enabled for a fresh profile. In **AI providers**, select **Groq reasoning**, enter the key and choose **Save route**. Repeat for **OpenRouter vision**. Use **Discover models** to check availability. Existing manual profiles can switch on automatic routing with the checkbox. Saving another provider switches to manual mode.
+
+| Request | Destination |
+| --- | --- |
+| `open Teams`, `system status`, `what time is it` | Windows, even when API keys are missing |
+| `Explain caching` or a question with an attached passage | Groq with recent text context |
+| `Describe my screen`, `/screen What is wrong here?` or **Ask about screen** | One local primary-screen preview. Only **Send to OpenRouter** transmits the image and question. |
+| **Computer control → Start desktop** | OpenRouter in automatic mode. Choose an image and tool-capable model for desktop actions. |
+
+Use **Test model** to check an entered or stored key against the selected model. Groq gets a short arithmetic question. OpenRouter gets a generated solid-color image. The result shows whether the expected answer came back and the round-trip time. **Save route** stores an entered key. Discovery alone can work without authentication on OpenRouter.
+
+Suggested models are editable. Short text questions use low reasoning effort on supported Groq GPT-OSS models. Longer questions, attachments and explicit analysis requests use the model's default effort. [Groq API reference](https://console.groq.com/docs/api-reference) · [OpenRouter models](https://openrouter.ai/models)
+
+**One launch, shared desktop settings.** Opening AJ Jarvis starts its floating assistant when the engine and credentials are ready. Disable this under **Computer control** if you prefer manual startup. Automatic routing uses OpenRouter for the desktop and Groq for dashboard text. In manual mode choose a vision and tool-capable model. The dashboard is the source of the next desktop provider, model and key. The same desktop model retains your selected Act or Dry run mode and confirmation choices. New or changed models start in Dry run with every step confirmed. Voice starts off. Change this model’s prompts under **Privacy and safety** in the desktop engine. Normal mode can run terminal commands directly. Mouse and keyboard activity still pauses automation.
+
+A running session continues unchanged. Finish any active task, quit the floating assistant from its tray menu, then choose **Computer control → Start desktop**. This also applies after changing a key. Settings edited inside the overlay do not overwrite the dashboard. Desktop chat history and dashboard notes remain separate.
+
+Choose **Read text locally** for Windows OCR. If no OpenRouter key is saved, only local reading and discard are available. Temporary cloud failures trigger local OCR and a one-minute pause on uploads. OCR extracts text without interpreting icons or taking actions.
+
+Try `volume`, `brightness down`, `open downloads`, `switch to Chrome tab 2`, `search Google for weather`, `create folder Work`, `move file memo.txt to Work/memo.txt`, or `close Notepad`. Tab selection needs an accessible Chrome or Edge tab strip. Google searches typed as a command, moves and closing windows ask first. A Google search that Jarvis plans from your request opens directly. During model requests, **Run locally** accepts Windows commands.
+
+For quick launches, use **Assistant**. Click **Open Teams** or type `open Microsoft Teams`, `please launch Outlook`, `switch to Chrome` or `Teams open pannu`. The dashboard uses the Windows Start menu and checks for an application window. It also recognizes Word, Excel, PowerPoint, WhatsApp, Edge, VS Code, Calculator, Notepad, File Explorer, Settings and the current workspace. These actions work offline. The Activity tab records the result and elapsed time.
+
+Use **Alt + Space** or **Ctrl + Shift + Space** for floating Jarvis while the dashboard is running. The Float button also works when another program owns the shortcut. Both views share chat history, memory and automatic routing.
+
+Jarvis handles a request in two stages. Windows rules answer the common ones at once, without a network call: `dark mode`, `open Spotify` (any app in the Start menu), `open YouTube and play [song]`, `volume 30`. Everything else goes to Groq in one call, which returns an answer or a list of up to six steps from a fixed set of Windows skills: apps, sites, web and YouTube search, theme, Settings pages, volume, brightness, media keys, window layout, folders, lock, snipping, PC readings, Teams messages and notes. The model cannot supply commands or code. Steps run in order and stop at the first failure. Teams messages, closing windows and desktop tasks ask first. If the Groq model is busy, `openai/gpt-oss-20b` takes over.
+
+Say or type `close this tab`, `close the tabs`, `close YouTube tabs` or `go to tab 2` for the Chrome, Edge or Brave window you used last. One tab closes at once. Several tabs are listed and ask first.
+
+In Act mode, the floating assistant (Ctrl + Alt + O) first offers a new request to Jarvis. If the Windows skills above can do it, no desktop model runs. Otherwise it works on the screen as before. Private, Background, Dry run, Guide and confirm-every-step sessions skip Jarvis, and so do follow-ups to the desktop model and requests with a password. This needs Jarvis running and a Groq key. Use **Desktop → Restart assistant** after an update.
+
+Press **Talk** or say “Hey Jarvis” to speak. For Tamil and natural speech, turn on **Tamil + English** on the Talk page. Closing the window while Hey Jarvis is on only minimizes it. Use **Voice → Quit Jarvis** to exit. After an update, **Restart to update** appears at the top.
+
+To send one Teams message without a model, type `open Teams, go to [full name] chat and send [message]`, `send [message] to [full name] on Teams` or `teams la [name] ku [message] anuppu`. Jarvis shows the recipient and message and asks first. It then opens the chat with that exact name from your chat list, types the message, reads it back and presses Send. It stops without sending when the name is missing or matches several chats, when the box holds a draft, or when you move to another app.
+
+Other multi-step requests that start with `open`, such as `open Notepad and write a list`, can start in the running desktop assistant from this chat. Turn on **Let other agents use openSkydive (MCP)** once in its Settings → Privacy and safety. Jarvis asks before it starts the task and uses the assistant's current mode. That switch also lets other programs that can read your user files start tasks.
+
+For a task inside an application, open it first, then press **Ctrl + Alt + O** while the overlay is running. State the exact target and a stopping point, such as “In Teams, find the chat with [full name] and draft [message]. Stop before sending.” If you closed the overlay, use **Computer control → Start desktop** to load the latest dashboard settings. The demo follows a script and cannot control the computer.
+
+1. Type `system status`, `list files`, or `create note hello.txt: Hello from Jarvis` in Assistant. These run on the computer without a key.
+2. Open **AI providers**, pick Groq or OpenRouter, enter your key, choose **Discover models**, select a chat model, then choose **Save route**. For Ollama or LM Studio, start your local model server first. Windows Credential Manager stores keys entered here.
+3. For a new desktop model, select a vision and tool-capable model and choose **Computer control → Start desktop**. Press **Ctrl + Alt + O** to show desktop automation. Choose **Act** when ready to allow clicks and typing.
+4. Open **Workspace** to choose a folder and edit text. The initial workspace is `%LOCALAPPDATA%\AJ Jarvis\Workspace`. Existing-file edits show a diff and create a backup in the adjacent `Backups` folder.
+5. Open **Knowledge** to import a document, or **Personal memory** to save a preference. Choose **Attach to chat** beside a passage or note that you want the model to receive.
+6. Open **Voice** for local wake listening. **Dictate** puts speech into the composer for review. **Read aloud** uses the installed Windows voice.
+
+The dashboard has an explicit provider selection. The chosen provider's own availability, rate limits, and pricing apply. Provider contracts are described in the [Groq compatibility guide](https://console.groq.com/docs/openai) and [OpenRouter API](https://openrouter.ai/docs).
+
+## Build and verify
+
+From the project directory in PowerShell, the following commands set up a fresh checkout, run the dashboard tests, and package the application. The setup accepts `-SevenZip 'C:\path\to\7z.exe'` when 7-Zip is outside PATH.
+
+```powershell
+.\scripts\setup-jarvis.ps1
+.\.venv\Scripts\python.exe -m unittest jarvis.test_app -v
+.\scripts\package-jarvis.ps1
+```
+
+See [requirements](REQUIREMENTS.md), [architecture](ARCHITECTURE.md), [development status](DEVELOPMENT_STATUS.md), [test results](TEST_REPORT.md), and [privacy details](docs/privacy.md).
+
+## Upstream project
+
+This checkout retains openSkydive's Apache 2.0 license and attribution. The upstream base commit is `4115225b5302fb519f541154c0a865d836324e27`. The following documentation describes the underlying openSkydive project and its installers.
+
 <p align="center">
   <img src="brand/banner.svg" width="840" alt="openSkydive. Command your desktop as fast as you can say it. Any model. 10x faster than traditional computer-use agents.">
 </p>

@@ -23,10 +23,10 @@ describe("plans that cannot be used yet", () => {
     document.body.append(list.node);
     const chips = [...list.node.querySelectorAll<HTMLElement>(".provider-chip")];
     expect(chips.map((each) => each.textContent)).toEqual(
-      ["OpenRouter", "Anthropic", "OpenAI", "Google", "DeepSeek", "Other provider", "ChatGPT plan", "Claude planNot available yet", "Gemini planNot available yet"]);
+      ["OpenRouter", "Groq", "NVIDIA NIM", "Together AI", "Anthropic", "OpenAI", "Google", "DeepSeek", "Other provider", "ChatGPT plan", "Claude planNot available yet", "Gemini planNot available yet"]);
     const [claude, gemini] = chips.slice(-2).map((each) => each.querySelector("input")!);
     expect([claude!.disabled, gemini!.disabled]).toEqual([true, true]);
-    expect(chips.map((each) => each.classList.contains("not-yet")).lastIndexOf(false)).toBe(6); // the others keep their colour, also while saving
+    expect(chips.map((each) => each.classList.contains("not-yet")).lastIndexOf(false)).toBe(9); // the others keep their colour, also while saving
     claude!.click();
     expect([picked, claude!.checked]).toEqual([[], false]);
     expect(list.node.querySelector("[data-part=plans-not-yet]")!.textContent).toBe(NOTE);
