@@ -23,7 +23,7 @@ LOANS = {
     "Outlook": "அவுட்லுக்", "Docker": "டாக்கர்", "Windows": "விண்டோஸ்", "Visual": "விஷுவல்", "Studio": "ஸ்டுடியோ", "Code": "கோட்",
     "Settings": "செட்டிங்ஸ்", "open": "ஓப்பன் ஓபன் ஒப்பன் ஒபன்", "close": "க்ளோஸ் குளோஸ் கிளோஸ்", "play": "ப்ளே பிளே", "search": "சர்ச் செர்ச்",
     "create": "கிரியேட் க்ரியேட்", "send": "செண்ட் சென்ட்", "message": "மெசேஜ்", "prompt": "ப்ராம்ப்ட் பிராம்ப்ட் ப்ராம்ட் பிராம்ட்", "wallpaper": "வால்பேப்பர்",
-    "image": "இமேஜ்", "video": "வீடியோ", "song": "சாங்", "browser": "ப்ரவுசர் பிரவுசர்", "tab": "டேப்", "file": "ஃபைல்", "folder": "ஃபோல்டர்",
+    "image": "இமேஜ்", "video": "வீடியோ", "song": "சாங் சாங்க சாங்கை சாங்கு", "browser": "ப்ரவுசர் பிரவுசர்", "tab": "டேப்", "file": "ஃபைல்", "folder": "ஃபோல்டர்",
     "download": "டவுன்லோட்", "install": "இன்ஸ்டால்", "update": "அப்டேட்", "desktop": "டெஸ்க்டாப்", "laptop": "லேப்டாப்", "screen": "ஸ்கிரீன்",
     "screenshot": "ஸ்கிரீன்ஷாட்", "brightness": "பிரைட்னஸ் ப்ரைட்னஸ் பிரைட்னெஸ் ப்ரைட்னெஸ்", "volume": "வால்யூம் வால்யும் வாலியூம்",
     "Bluetooth": "ப்ளூடூத் புளூடூத்", "WiFi": "வைஃபை வைபை", "dark": "டார்க்", "light": "லைட்", "mode": "மோட் மோடு", "off": "ஆஃப்", "on": "ஆன்",
@@ -101,6 +101,21 @@ def closest(said, names):
         else:
             continue
         best.append((-fit, -difflib.SequenceMatcher(None, said.casefold(), bare, False).ratio(), len(name), name))
+    return min(best)[3] if best else None
+
+
+def sounds_like(said, names, least=0.72):
+    """The one of these names that is nearest in sound, else None. It is for a question back, never for an action by itself."""
+    heard = shape(said).replace("a", "")
+    if len(heard) < 2:
+        return None
+    best = []
+    for name in names:
+        plain = re.sub(r"\s*\(.*?\)", "", name)
+        sound = shape(plain).replace("a", "")
+        fit = difflib.SequenceMatcher(None, heard, sound, False).ratio()
+        if fit >= least:
+            best.append((-round(fit, 2), -difflib.SequenceMatcher(None, said.casefold(), plain.casefold(), False).ratio(), len(name), name))
     return min(best)[3] if best else None
 
 

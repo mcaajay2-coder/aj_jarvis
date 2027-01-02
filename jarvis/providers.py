@@ -89,7 +89,7 @@ def get_key(provider, url):
     except pywintypes.error as exc:
         if exc.winerror != 1168:
             raise
-    variable = CATALOG[provider]["keyVariable"]
+    variable = CATALOG[provider]["keyVariable"] if provider in CATALOG else provider.upper() + "_API_KEY"
     return os.environ.get(variable, "") if variable and provider != "custom" else ""
 
 

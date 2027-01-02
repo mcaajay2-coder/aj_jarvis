@@ -14,9 +14,21 @@ from bridge.openskydive_bridge.redact import Redactor
 def protect(question, answer, route):
     scrub = Redactor.from_env(os.environ).scrub
     def clean(value):
-        return scrub(re.sub(r"(?i)\b(?:gsk_|sk-or-|nvapi-)[\w.-]+", "[redacted]", value))
+        return scrub(re.sub(r"(?i)\b(?:gsk_|sk-or-|nvapi-|sk_)[\w.-]+", "[redacted]", value))
     data = json.dumps([clean(question), clean(answer), route], ensure_ascii=False)
     return win32crypt.CryptProtectData(data.encode("utf-8"), "Jarvis chat", None, None, None, 1)
+
+
+def last_exchanges(db, since, most):
+    """The newest (question, answer) pairs saved after ``since`` in milliseconds, the oldest first."""
+    found = []
+    for (payload,) in db.execute("SELECT payload FROM chats WHERE stamp > ? ORDER BY id DESC LIMIT ?", (since, most)):
+        try:
+            question, answer, _ = json.loads(win32crypt.CryptUnprotectData(payload, None, None, None, 1)[1])
+        except (VaultError, ValueError, TypeError):
+            continue
+        found.append((question, answer))
+    return found[::-1]
 
 
 def archive_rows(db, data):

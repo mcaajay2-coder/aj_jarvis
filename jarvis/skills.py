@@ -16,7 +16,7 @@ from bridge.openskydive_bridge.commands.websites import SITES
 from bridge.openskydive_bridge.computer_appearance import appearance_control
 from bridge.openskydive_bridge.computer_radios import for_platform as radios_for
 
-from jarvis import browser_tabs, hearing, quick, teams, windows_control
+from jarvis import browser_tabs, hearing, quick, windows_control
 
 PAGES = {
     "home": "", "display": "display", "night light": "nightlight", "sound": "sound", "notifications": "notifications",
@@ -56,7 +56,9 @@ SKILLS = {
     "lock_screen": "",
     "screenshot": "opens the Windows snipping bar",
     "system_info": "target: performance (processor, RAM, disk, busiest apps and advice, also for a slow PC), jarvis (how Jarvis itself performed today), memory (RAM and the apps that use most), battery, disk space, uptime, system status or time",
-    "teams_message": "target: full name of the person; value: exact message",
+    "teams_message": "opens Teams, finds the person, writes and sends. target: the person's name as the user said it; value: the finished message",
+    "whatsapp_message": "the same in WhatsApp. target: the person's or group's name as the user said it; value: the finished message",
+    "remember": "keeps a fact for all later chats, only when the user asks to remember or note it. target: short title; value: the fact in one sentence",
     "create_note": "target: file name ending in .txt or .md; value: text",
     "desktop_task": "target: full instruction. Slow. Only for clicking inside an app when no other skill fits",
 }
@@ -65,7 +67,7 @@ SKILLS = {
 # How a skill that answers with a sentence says that it did its work. Any other sentence is a failure.
 DONE = {
     "open_app": r"(?:Opened|Switched to|Asked Windows|\w[\w ]* is open)", "close_app": r"(?:Closed the|.+ received the close request)",
-    "volume": r"(?:Volume is|Muted|Unmuted)", "brightness": r"Brightness is", "radio": r"(?:Wi-Fi|Bluetooth) is", "teams_message": r"Sent to ",
+    "volume": r"(?:Volume is|Muted|Unmuted)", "brightness": r"Brightness is", "radio": r"(?:Wi-Fi|Bluetooth) is", "teams_message": r"Sent to ", "whatsapp_message": r"Sent to ",
     "desktop_task": r"Started in ", "ask_ai": r"(?:Your prompt is|Asked) ", "play_youtube": r"Opened the first", "system_info": r"(?!No battery)", "folder": r"Asked Windows",
 }
 TITLES = {
@@ -73,7 +75,7 @@ TITLES = {
     "open_site": "Open {0}", "ask_ai": "Put a prompt into {0}", "look_up": "Look up {0}", "web_search": "Search for {0}", "play_youtube": "Play {0} on YouTube", "theme": "Turn on {0} mode",
     "settings": "Open {0} settings", "volume": "Volume {0}", "brightness": "Brightness {0}", "radio": "Turn {0}", "installed": "Check whether {0} is installed", "media": "Media: {0}",
     "window": "Window: {0}", "folder": "Open {0}", "lock_screen": "Lock Windows", "screenshot": "Open the snipping bar",
-    "system_info": "Read {0}", "teams_message": "Send a Teams message to {0}", "create_note": "Create the note {0}",
+    "system_info": "Read {0}", "teams_message": "Send a Teams message to {0}", "whatsapp_message": "Send a WhatsApp message to {0}", "remember": "Remember {0}", "create_note": "Create the note {0}",
 }
 
 
@@ -222,7 +224,10 @@ def set_theme(mode):
 
 
 def _site(name):
-    name = name.casefold().strip()
+    name = re.sub(r"^(?:https?://)?(?:www\.)?|/$", "", name.casefold().strip())
+    bare = re.sub(r"\.(?:com|org|net|in|ai)$", "", name)  # youtube.com is YouTube
+    if bare in {"youtube", "gmail"} or bare in quick.EXTRA or any(bare in site.names for site in SITES):
+        name = bare
     return quick.ALIASES.get(name, name)
 
 
@@ -362,8 +367,8 @@ def settings(name):
     return f"Opened {name} settings."
 
 
-def run(step, *, said, workspace, confirm, app):
-    """Carry out one planned step and return what happened, as a sentence or as a dict with ``text``. ``app`` supplies notes, status and the desktop engine."""
+def run(step, *, said, workspace, confirm, app, inline=False):
+    """Carry out one planned step and return what happened, as a sentence or as a dict with ``text``. ``app`` supplies notes, messages, status and the desktop engine. ``inline`` is for the chat, where Jarvis can ask back in words."""
     do, target, value = step["do"], step["target"].strip(), step["value"].strip()
     if do == "open_app":
         if _site(target) in {"youtube", "gmail"}:
@@ -424,10 +429,10 @@ def run(step, *, said, workspace, confirm, app):
         return "Opened the snipping bar."
     if do == "system_info":
         return app.system_info(target.casefold())
-    if do == "teams_message":
-        if not target or not value:
-            raise Failed("Tell me the full name and the message.")
-        return teams.send(target, value, workspace, confirm)
+    if do in {"teams_message", "whatsapp_message"}:
+        return app.send_message("Teams" if do == "teams_message" else "WhatsApp", target, value, said, None if inline else confirm)
+    if do == "remember":
+        return app.remember(target, value, said)
     if do == "create_note":
         app.write_file(target, value, None)
         return f"Created {target} in your workspace."

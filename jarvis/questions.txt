@@ -260,3 +260,15 @@ ai | கோபைலட்ட ஓப்பன் பண்ணி ஒரு birth
 ai | batman wallpaper-க்கு ஒரு நல்ல prompt எழுதி கொடு | answer in Tamil
 ai | close cloud | close_app:claude
 ai | கிளாட் ஓப்பன் பண்ணு, அப்புறம் WhatsApp-உம் ஓப்பன் பண்ணு | open_app:claude + open_app:whatsapp
+pc | YouTube open பண்ணி பேசாமல சாங்க போடு. | play_youtube:பேசாமல song
+pc | YouTube பேசாமலில் சாமல் போடச் சொன்னோம். | play_youtube:பேசாமலில் சாமல்
+pc | YouTube-ல பேசாமலே போடு | play_youtube:பேசாமலே
+pc | யூடியூப் ஓப்பன் பண்ணி பேசாமலே பாட்டு போடு | play_youtube:பேசாமலே song
+ai | YouTube-ல ஒரு நல்ல பாட்டு போடு | play_youtube:.+
+ai | YouTube open பண்ணு | open_site:youtube(\.com)?
+# Messages and memory
+ai | tell Ravi Kumar on WhatsApp that I can't come to the meeting today | whatsapp_message:.*ravi kumar.*
+ai | டீம்ஸ் ஓப்பன் பண்ணி அருண்மணிக்கு ஹலோன்னு மெசேஜ் அனுப்பு | teams_message:.*aru.*
+ai | வாட்ஸ்அப்ல ரவி குமாருக்கு நான் இந்த மீட்டிங்க்கு வர முடியாதுன்னு சொல்லு | whatsapp_message:.*ravi.*
+ai | send a massage to Priya on watsapp that i will be lat by ten minits | whatsapp_message:.*priya.*
+ai | remember that my manager is Ravi Kumar | remember:.+

@@ -12,7 +12,9 @@ from unittest.mock import MagicMock, Mock, patch
 
 from jarvis import providers, skills
 from jarvis.app import Assistant
-from jarvis.web import _public as web_public  # setUp puts a guard in its place
+from jarvis.sarvam import _send as sarvam_send  # setUp puts guards in the place of these three
+from jarvis.speech_turn import _request as speech_request
+from jarvis.web import _public as web_public
 from jarvis.workspace import safe_path
 
 
@@ -213,16 +215,26 @@ class JarvisTest(unittest.TestCase):
             self.assertEqual(changed["mode"], "dry")
             self.assertTrue(changed["confirmRisky"] and changed["confirmAll"])
 
-    def test_chat_archive_survives_restart_without_adding_cloud_context(self):
-        self.app.ask("system status")
+    def test_last_five_exchanges_survive_a_restart_until_a_new_chat(self):
+        ask = self.smart(*[self.plan(f"Answer {n}.") for n in range(9)])
+        for n in range(7):
+            self.app.ask(f"tell me something about topic{n}")
+        self.assertNotIn(b"topic6", self.app._db.read_bytes())  # encrypted
         other = Assistant(self.data)
-        self.assertEqual(other.conversations()[0]["question"], "system status")
-        self.assertEqual(other._turns, [])
-        other.clear_chat()
-        self.assertTrue(other.conversations())
         other._window = Mock()
-        other._window.create_confirmation_dialog.return_value = True
-        other.delete_conversations()
+        other.ask("and the one before?")
+        sent = json.dumps(ask.call_args.args[3])
+        self.assertIn("topic6", sent)
+        self.assertIn("topic2", sent)
+        self.assertNotIn("topic1", sent)
+        other.clear_chat()
+        third = Assistant(self.data)
+        third._window = Mock()
+        third.ask("go on with it")
+        self.assertNotIn("topic", json.dumps(ask.call_args.args[3]))
+        self.assertTrue(third.conversations())
+        third._window.create_confirmation_dialog.return_value = True
+        third.delete_conversations()
         self.assertFalse(self.app.conversations())
 
     def test_engine_history_is_read_only_and_local(self):
@@ -602,9 +614,14 @@ class JarvisTest(unittest.TestCase):
         # No test may reach the real Teams window or a desktop engine that is running on this PC.
         for target, change in (
             ("jarvis.teams._deliver_on_com_thread", {"side_effect": AssertionError("real Teams")}),
+            ("jarvis.whatsapp._deliver_on_com_thread", {"side_effect": AssertionError("real WhatsApp")}),
+            ("jarvis.teams._open_on_com_thread", {"side_effect": AssertionError("real Teams")}),
+            ("jarvis.whatsapp._open_on_com_thread", {"side_effect": AssertionError("real WhatsApp")}),
             ("jarvis.handoff.endpoint_file", {"return_value": self.data / "no-mcp.json"}),
             # This PC may hold a real Groq key. Tests of the planner supply their own answers.
             ("jarvis.brain._ask", {"side_effect": AssertionError("real Groq")}),
+            ("jarvis.speech_turn._request", {"side_effect": AssertionError("real Groq speech")}),
+            ("jarvis.sarvam._send", {"side_effect": AssertionError("real Sarvam")}),
             ("jarvis.web._fetch", {"side_effect": AssertionError("real search")}),
             ("jarvis.web._public", {"side_effect": AssertionError("real lookup")}),
             ("jarvis.app.Assistant._brain_ready", {"return_value": False}),
@@ -853,16 +870,154 @@ class JarvisTest(unittest.TestCase):
         for bad in ("", "no", '{"reply": ""}', '{"reply": 3}', '{"reply": "a", "used": 4}'):
             self.assertIsNone(brain.parse_found(bad), bad)
 
-    def test_planned_message_still_asks(self):
-        self.smart(*[self.plan("Sending.", ("teams_message", "Ravi Kumar", "hi"))] * 2)
-        with patch("jarvis.teams.windows_control.visible_window", return_value=1), \
-                patch("jarvis.teams._deliver_on_com_thread", return_value="Sent to Ravi Kumar on Teams: hi") as deliver:
-            self.app._window.create_confirmation_dialog.return_value = False
-            self.assertFalse(self.app.ask("tell Ravi Kumar hi")["steps"][0]["ok"])
-            deliver.assert_not_called()
-            self.app._window.create_confirmation_dialog.return_value = True
-            self.assertTrue(self.app.ask("tell Ravi Kumar hi")["steps"][0]["ok"])
-            deliver.assert_called_once()
+    def sender(self, *results, app="teams"):
+        """Turn sending on with these outcomes in place of the real app."""
+        window = patch("jarvis.teams.windows_control.visible_window", return_value=1)
+        window.start()
+        self.addCleanup(window.stop)
+        for name in ("teams", "whatsapp"):
+            finds = patch(f"jarvis.{name}._open_on_com_thread", return_value=None)
+            finds.start()
+            self.addCleanup(finds.stop)
+        change = patch(f"jarvis.{app}._deliver_on_com_thread", side_effect=list(results))
+        self.addCleanup(change.stop)
+        return change.start()
+
+    def test_planned_message_asks_in_the_chat_until_told_not_to(self):
+        ask = self.smart(*[self.plan("Sending.", ("teams_message", "Ravi Kumar", "I will be late."))] * 4)
+        deliver = self.sender(*["Sent to Ravi Kumar on Teams: I will be late."] * 3)
+        words = "tell Ravi Kumar that I will be late"
+        answer = self.app.ask(words)
+        self.assertIn("Send this to Ravi Kumar on Teams? “I will be late.”", answer["text"])
+        self.assertTrue(answer["steps"][0]["asks"])
+        self.assertEqual(self.app.ask("வேண்டாம்")["text"], "Cancelled. Nothing was sent.")
+        deliver.assert_not_called()
+        self.app.ask(words)
+        self.assertIn("Sent to Ravi Kumar", self.app.ask("ஆமா, அனுப்பு")["text"])
+        deliver.assert_called_once_with("Ravi Kumar", "I will be late.")
+        self.app._window.create_confirmation_dialog.assert_not_called()
+        # An answer counts once.
+        ask.side_effect = [self.plan("Yes what?")]
+        self.app.ask("yes")
+        deliver.assert_called_once()
+        self.app.send_directly(True)
+        ask.side_effect = [self.plan("Sending.", ("teams_message", "Ravi Kumar", "I will be late."))]
+        self.assertTrue(self.app.ask(words)["steps"][0]["ok"])
+        self.assertEqual(deliver.call_count, 2)
+        self.assertNotIn("ravi", json.dumps(self.app.history()).casefold())
+
+    def test_a_message_the_user_did_not_ask_for_is_never_sent_at_once(self):
+        self.app.send_directly(True)
+        deliver = self.sender()
+        self.smart(self.plan("x", ("teams_message", "Mallory Bad", "my secrets")), self.plan("x", ("whatsapp_message", "Ravi", "hello")))
+        self.assertIn("Send this to Mallory Bad", self.app.ask("tell me who won the match")["text"])
+        self.assertIn("Send this to Ravi", self.app.ask("how old is Ravi")["text"])
+        deliver.assert_not_called()
+
+    def test_a_similar_name_is_asked_once_and_then_known(self):
+        from jarvis import teams
+        self.app.send_directly(True)
+        step = self.plan("Sending.", ("teams_message", "Ravee Kumarr", "hi"))
+        self.smart(step, step)
+        deliver = self.sender(teams.Unsure("Ravi Kumar D", "Teams"), "Sent to Ravi Kumar D on Teams: hi", "Sent to Ravi Kumar D on Teams: hi")
+        self.assertIn("Did you mean Ravi Kumar D?", self.app.ask("please send hi there now to Ravee Kumarr")["text"])
+        self.assertIn("Sent to", self.app.ask("yes")["text"])
+        self.assertIn("Sent to", self.app.ask("please send hi there now to Ravee Kumarr")["text"])
+        self.assertEqual([call.args[0] for call in deliver.call_args_list], ["Ravee Kumarr", "Ravi Kumar D", "Ravi Kumar D"])
+        known = self.app.message_settings()["people"]
+        self.assertEqual(known, [{"app": "Teams", "heard": "ravee kumarr", "name": "Ravi Kumar D"}])
+        self.app.forget_person("Teams", "ravee kumarr")
+        self.assertEqual(self.app.message_settings()["people"], [])
+
+    def test_one_question_holds_the_name_of_the_chat_that_was_found(self):
+        from jarvis import teams
+        deliver = self.sender("Sent to Ravi Kumar D on Teams: hi")
+        with patch("jarvis.teams._open_on_com_thread", side_effect=[teams.Unsure("Ravi Kumar D", "Teams"), teams.Stopped("Not in the list. Nothing was sent.")]):
+            answer = self.app.ask("send hi to Ravee Kumarr on Teams")
+            self.assertIn("Send this to Ravi Kumar D on Teams? “hi”", answer["text"])
+            self.assertEqual(answer["spoken"], "Send “hi” to Ravi Kumar D?")
+            done = self.app.ask("yes")
+            self.assertEqual((done["text"], done["spoken"]), ("Sent to Ravi Kumar D on Teams: hi", "Sent to Ravi Kumar D."))
+            deliver.assert_called_once_with("Ravi Kumar D", "hi")
+            # A name that fits no chat is said at once, without a question before it.
+            self.assertIn("Not in the list", self.app.ask("send hi to Xavier on Teams")["text"])
+        self.assertIsNone(self.app._asked)
+
+    def test_speech_is_written_down_while_the_pause_runs(self):
+        from jarvis import speech_turn
+        loud, still = b"\x00\x10\x00\xf0" * 320, bytes(1280)
+        def turn(*frames, pause=speech_turn.PAUSE):
+            heard = []
+            def hear(pcm):
+                heard.append(len(pcm) // 1280)
+                return f"words {len(heard)}"
+            with patch.object(speech_turn, "has_voice", return_value=True):
+                ahead = speech_turn.Ahead(hear)
+                pcm = speech_turn.pcm_turn(iter(frames), lambda frame: float(any(frame)), lambda: False, lambda value: None, early=ahead, pause=pause)
+                return ahead.words(pcm), heard, len(pcm) // 1280
+        words, heard, size = turn(*[still] * 5, *[loud] * 20, *[still] * 40)
+        self.assertEqual((words, len(heard)), ("words 1", 1))
+        self.assertEqual(size - heard[0], speech_turn.PAUSE - speech_turn.PAUSE // 2)
+        # Going on after a short stop: only what holds the whole sentence counts.
+        words, heard, size = turn(*[still] * 5, *[loud] * 20, *[still] * 15, *[loud] * 20, *[still] * 40)
+        self.assertEqual(words, f"words {len(heard)}")
+        self.assertGreater(heard[-1], 55)
+        # Four stops cost at most two requests ahead and the one for the whole.
+        words, heard, size = turn(*[still] * 5, *([loud] * 20 + [still] * 15) * 4, *[still] * 40)
+        self.assertLessEqual(len(heard), 3)
+        self.assertEqual(heard[-1], max(heard))
+        self.assertLess(turn(*[still] * 5, *[loud] * 20, *[still] * 40, pause=speech_turn.SHORT_PAUSE)[2], 45)
+
+    def test_a_question_about_a_message_ends(self):
+        deliver = self.sender()
+        self.assertIn("Send this to", self.app.ask("send hi to Ravi on WhatsApp")["text"])
+        self.app._asked["until"] = 0
+        self.app._local = Mock(return_value="something else")
+        self.assertEqual(self.app.ask("yes")["text"], "something else")
+        self.app.ask("send hi to Ravi on WhatsApp")
+        self.app.ask("system status")  # another request drops it
+        self.assertIsNone(self.app._asked)
+        deliver.assert_not_called()
+
+    def test_a_short_answer_to_a_question_is_not_a_greeting(self):
+        ask = self.smart(self.plan("What should I send to Ravi?"), self.plan("Sending.", ("teams_message", "Ravi", "Hi!")))
+        self.sender()
+        self.app.ask("send a Teams message to Ravi")
+        answer = self.app.ask("Hi!")
+        self.assertEqual(ask.call_count, 2)
+        self.assertIn("What should I send to Ravi?", json.dumps(ask.call_args.args[3]))
+        self.assertIn("Send this to Ravi on Teams? “Hi!”", answer["text"])
+
+    def test_corrected_words_are_shown_and_kept(self):
+        self.smart({**self.plan("Opening."), "understood": "Tell me about quantum physics"}, {**self.plan("Hm."), "understood": "x" * 400})
+        self.assertEqual(self.app.ask("tel me abot kwantum fisics")["understood"], "Tell me about quantum physics")
+        self.assertIn("quantum physics", json.dumps(self.app._turns))
+        self.assertEqual(self.app.ask("short words here")["understood"], "short words here")
+
+    def test_facts_go_along_only_when_asked_for(self):
+        remember = self.plan("Noted.", ("remember", "Manager", "My manager is Ravi Kumar."))
+        ask = self.smart(remember, self.plan("ok"), remember, self.plan("x", ("remember", "Bank", "The PIN is 1234")))
+        self.assertIn("I will remember", self.app.ask("remember that my manager is Ravi Kumar")["text"])
+        self.app.save_memory(None, "Private", "stays here")
+        self.app.ask("what should I do about my manager")
+        system = ask.call_args.args[3][0]["content"]
+        self.assertIn("Manager: My manager is Ravi Kumar.", system)
+        self.assertNotIn("stays here", system)
+        self.assertFalse(self.app.ask("who is my manager then")["steps"][0]["ok"])
+        self.assertFalse(self.app.ask("remember my bank details")["steps"][0]["ok"])
+        self.assertEqual(len(self.app.memories()), 2)
+
+    def test_names_are_found_by_sound(self):
+        from jarvis import hearing, teams, whatsapp
+        names = ["Ravi Kumar", "Arunmani D", "Priya", "Office Group"]
+        for said, wanted in {"Arun money D": "Arunmani D", "அருண்மணி": "Arunmani D", "Ravee Kumarr": "Ravi Kumar", "பிரியா": "Priya", "Xavier": None, "": None}.items():
+            self.assertEqual(hearing.sounds_like(said, names), wanted, said)
+        rows = ["Chat Ravi Kumar see you", "Chat Arunmani D (You) You: ok", "a heading"]
+        self.assertEqual(teams.nearest_row(rows, "Arun money D"), 1)
+        self.assertIsNone(teams.nearest_row(rows, "Xavier"))
+        for row, name in {"Ravi Kumar 2:11 pm You: see you at 5:30": "Ravi Kumar", "Office Group Yesterday Priya: ok": "Office Group",
+                          "Priya 08/04/2026 hi": "Priya", "Chats": "", "Hey there! I am using WhatsApp.": ""}.items():
+            self.assertEqual(whatsapp.name_in(row), name, row)
 
     def test_conversation_keeps_context_but_not_documents(self):
         ask = self.smart(self.plan("Try blue."), self.plan("Yes, navy."))
@@ -1056,7 +1211,7 @@ class JarvisTest(unittest.TestCase):
              patch("jarvis.speech_turn.urllib.request.build_opener") as opener:
             opener.return_value.open.side_effect = refused
             with self.assertRaisesRegex(providers.Unavailable, "about 14 min"):
-                speech_turn._request(b"", first, "")
+                speech_request(b"", first, "")
             with patch("jarvis.speech_turn._request", return_value=("hello", "english")) as ask:
                 self.assertEqual(speech_turn.transcribe(b""), "hello")
                 self.assertEqual([call.args[1] for call in ask.call_args_list], [second])
@@ -1078,6 +1233,91 @@ class JarvisTest(unittest.TestCase):
             skills.ask_ai("claude", "hi")
             browse.assert_called_once_with("https://claude.ai/new?q=hi")
             start.assert_not_called()
+
+    def test_noise_is_not_taken_for_speech(self):
+        import random
+        from jarvis import speech_turn
+        from jarvis.handsfree import MODELS
+        for written, kept in (
+            ("Thank you for watching.", ""), ("Subtitles by the Amara.org community", ""), ("Please subscribe to my channel!", ""),
+            ("Open Claude. Thank you for watching.", "Open Claude."), ("Volume 30. Volume 30.", "Volume 30."), ("Thank you", "Thank you"),
+            ("How do I subscribe to a newsletter?", "How do I subscribe to a newsletter?"),
+        ):
+            with self.subTest(written=written):
+                self.assertEqual(speech_turn._echo(written), kept)
+        # A knock does not end the turn: the words after it are still heard.
+        turns = iter([b"knock", b"words"])
+        with patch.object(speech_turn, "microphone") as source, patch.object(speech_turn, "pcm_turn", side_effect=lambda *_: next(turns)), \
+             patch.object(speech_turn, "has_voice", side_effect=lambda pcm: pcm == b"words"):
+            self.assertEqual(speech_turn.record(lambda: False, lambda value: None), b"words")
+            source.return_value.close.assert_called_once()
+        if (MODELS / "silero_vad.onnx").is_file():
+            chance = random.Random(1)
+            self.assertFalse(speech_turn.has_voice(b"".join(int(chance.gauss(0, 800)).to_bytes(2, "little", signed=True) for _ in range(32000))))
+
+    def test_youtube_opens_and_a_title_is_not_a_command(self):
+        from jarvis import phrases
+        with patch("jarvis.skills.quick.browse") as browse:
+            for name in ("youtube.com", "https://www.youtube.com/", "YouTube"):
+                self.assertEqual(skills.open_site(name, "open youtube"), "Opened YouTube.")
+            browse.assert_called_with("https://www.youtube.com/")
+        for said in ("YouTube volume 30 போடு", "YouTube-ல dark mode போடு", "YouTube open பண்ணு"):
+            self.assertFalse(any(step["do"] == "play_youtube" for step in phrases.understand(said) or []), said)
+
+    def test_sarvam_hears_and_reads(self):
+        import base64
+        import io
+        import urllib.error
+        import wave
+        from jarvis import sarvam, speech_turn
+        sound = io.BytesIO()
+        with wave.open(sound, "wb") as out:
+            out.setparams((1, 2, 22050, 0, "NONE", ""))
+            out.writeframes(b"\1\0" * 100)
+        answers = [{"transcript": "Claude open பண்ணு", "language_code": "ta-IN"}, {"audios": [base64.b64encode(sound.getvalue()).decode()]}]
+        with patch.object(sarvam, "_send", sarvam_send), patch.object(sarvam, "key", return_value="secret-key"), patch("jarvis.sarvam.urllib.request.build_opener") as opener:
+            opener.return_value.open.return_value.__enter__.return_value.read.side_effect = [json.dumps(row).encode() for row in answers]
+            self.assertEqual(sarvam.transcribe(b"\0\0"), "Claude open பண்ணு")
+            asked = opener.return_value.open.call_args.args[0]
+            self.assertEqual((asked.full_url, asked.get_header("Api-subscription-key")), ("https://api.sarvam.ai/speech-to-text", "secret-key"))
+            for part in (b"saaras:v4", b"codemix", b"unknown", b'"Claude"'):
+                self.assertIn(part, asked.data)
+            self.assertNotIn(b"secret-key", asked.data)
+            self.assertEqual(sarvam.speech("வணக்கம் Jarvis"), (b"\1\0" * 100, 22050))
+            self.assertEqual(json.loads(opener.return_value.open.call_args.args[0].data)["language_code"], "ta-IN")
+            for code, kind, words in ((403, ValueError, "did not accept"), (402, providers.Unavailable, "credits"), (429, providers.Unavailable, "busy")):
+                opener.return_value.open.side_effect = urllib.error.HTTPError("", code, "", {}, io.BytesIO())
+                with self.assertRaisesRegex(kind, words) as caught:
+                    sarvam.transcribe(b"")
+                self.assertNotIn("secret-key", str(caught.exception))
+        self.assertLessEqual(len(sarvam.TERMS), 50)
+        self.assertEqual([sarvam.voice_for(text)[0] for text in ("Hello there", "நான் YouTube-ல தேடுறேன்", "नमस्ते", "నమస్కారం")], ["en-IN", "ta-IN", "hi-IN", "te-IN"])
+
+        # Without a key nothing changes. With one, Groq takes over only when Sarvam cannot answer.
+        with patch.object(sarvam, "key", return_value=""), self.assertRaises(ValueError):
+            self.app.voice_settings(True, "sarvam")
+        with patch.object(sarvam, "key", return_value="k"), patch.object(providers, "get_key", return_value="g"), patch.object(providers, "save_key") as save, \
+             patch.object(speech_turn, "transcribe", return_value="from groq") as groq, patch.object(sarvam, "transcribe", return_value="from sarvam") as hears:
+            self.assertEqual(self.app.save_sarvam(" k ")["engine"], "sarvam")
+            save.assert_called_once_with("sarvam", "https://api.sarvam.ai", "k")
+            self.assertEqual(self.app._hear(b"1"), "from sarvam")
+            groq.assert_not_called()
+            hears.side_effect = providers.Unavailable("busy")
+            self.assertEqual(self.app._hear(b"1"), "from groq")
+            self.assertEqual(self.app.speech_state()["trouble"], "busy")
+            asked = hears.call_count
+            self.app._hear(b"1")  # left alone for a while
+            self.assertEqual(hears.call_count, asked)
+            self.app._sarvam_rests = 0
+            hears.side_effect = ValueError("bad key")
+            with self.assertRaises(ValueError):
+                self.app._hear(b"1")
+            with patch.object(sarvam, "speech", return_value=(b"", 22050)) as speech, patch.object(sarvam, "play") as play:
+                self.app.voice_reply("Hello", "வணக்கம்")
+                speech.assert_called_once_with("வணக்கம்")
+                play.assert_called_once()
+        with self.assertRaisesRegex(ValueError, "different provider"):
+            sarvam.save("gsk_abc")
 
     def test_tamil_voice_reads_the_tamil_text(self):
         words = "\u0bb5\u0ba3\u0b95\u0bcd\u0b95\u0bae\u0bcd"
@@ -1125,10 +1365,148 @@ class JarvisTest(unittest.TestCase):
         import array
         from jarvis.speech_turn import pcm_turn
         def frame(level): return array.array("h", [level, -level] * 320).tobytes()
+        def turn(*frames):
+            used = []
+            voice = lambda frame: 0.9 if frame[:2] in {speech[:2], behind[:2]} else 0.0  # noqa: E731
+            pcm = pcm_turn((used.append(1) or item for item in frames), voice, lambda: False, lambda _: None)
+            return len(pcm) // 1280, len(used)
+        speech, behind, fan = frame(420), frame(60), frame(2000)
         # Jarvis's own "Yes?" fades out first, then a quiet room, then a soft voice, then silence.
-        frames = [frame(300)] * 5 + [frame(30)] * 25 + [frame(420)] * 30 + [frame(30)] * 40
-        self.assertGreater(len(pcm_turn(iter(frames), lambda: False, lambda _: None)), 30 * 1280)
-        self.assertEqual(pcm_turn(iter([frame(30)] * 260), lambda: False, lambda _: None), b"")
+        self.assertGreater(turn(*[frame(300)] * 5, *[frame(30)] * 25, *[speech] * 30, *[frame(30)] * 40)[0], 30)
+        self.assertEqual(turn(*[frame(30)] * 260)[0], 0)
+        # A fan louder than the voice does not start a turn, and does not keep it open. Nor does someone far behind.
+        self.assertEqual(turn(*[fan] * 260)[0], 0)
+        for after in (fan, behind):
+            self.assertEqual(turn(*[fan] * 10, *[speech] * 30, *[after] * 200)[1], 65)
+
+    def test_the_microphone_stays_open_and_a_turn_can_begin_in_the_past(self):
+        import types
+        from jarvis import speech_turn
+        opened = []
+        class Input:
+            def __init__(self, callback, **rest):
+                self.say, self.closed = callback, False
+                opened.append(self)
+            def start(self): pass
+            def close(self): self.closed = True
+        with patch.dict("sys.modules", sounddevice=types.SimpleNamespace(RawInputStream=Input, _terminate=Mock(), _initialize=Mock())):
+            with speech_turn.microphone_open():
+                with patch("jarvis.speech_turn.time.monotonic", side_effect=[1.0, 2.0, 3.0]):
+                    for piece in (b"a", b"b", b"c"):
+                        opened[0].say(piece * 640)
+                turn = speech_turn.microphone(320, since=2.0)
+                opened[0].say(b"d" * 640)
+                self.assertEqual([next(turn)[:1] for _ in range(3)], [b"b", b"c", b"d"])
+                turn.close()
+                fresh = speech_turn.microphone(640)  # two pieces make one block
+                opened[0].say(b"e" * 640)
+                opened[0].say(b"f" * 640)
+                self.assertEqual(next(fresh), b"e" * 640 + b"f" * 640)
+                fresh.close()
+                self.assertFalse(opened[0].closed)
+            self.assertTrue(opened[0].closed)
+            speech_turn.microphone(320).close()
+            self.assertEqual(len(opened), 2)
+
+    def test_a_quiet_recording_is_made_louder_without_its_hum(self):
+        import audioop
+        import numpy as np
+        from jarvis import speech_turn
+        at = np.arange(16000) / 16000
+        voice, hum = 300 * np.sin(2 * np.pi * 400 * at), 3000 * np.sin(2 * np.pi * 50 * at)
+        out = speech_turn.even((voice + hum).astype(np.int16).tobytes())
+        self.assertAlmostEqual(audioop.rms(out, 2), 300 * 12 / 2 ** 0.5, delta=60)
+        near = (15000 * np.sin(2 * np.pi * 400 * at)).astype(np.int16).tobytes()
+        self.assertAlmostEqual(audioop.rms(speech_turn.even(near), 2), audioop.rms(near, 2), delta=20)
+        self.assertEqual(speech_turn.even(b"12"), b"12")
+
+    def test_hey_moose_is_a_short_call_that_both_judges_take(self):
+        from jarvis import handsfree
+        def heard(pattern, likely=0.9, windows="MOOSE"):
+            judge = Mock(return_value=windows)
+            call = handsfree.ShortCall(lambda block: float(block), lambda: likely, judge)
+            return any([call(sign.encode()) for sign in pattern]), judge.call_count
+        self.assertEqual(heard("000001111000000"), (True, 1))
+        self.assertEqual(heard("000001111000000", windows="OTHER"), (False, 1))
+        self.assertEqual(heard("000001111000000", likely=0.1), (False, 0))
+        self.assertEqual(heard("0000011000000"), (False, 0))  # a click
+        self.assertEqual(heard("00000" + "1" * 25 + "000000"), (False, 0))  # a sentence
+        self.assertEqual(heard("1" * 16 + "000" + "1111000000"), (False, 0))  # the end of one
+        class Silent:
+            def reset(self): pass
+            def score(self, block): return 0.0
+        self.assertEqual(handsfree.wait_wake([b"0"] * 3, Silent(), Mock(), call=lambda block: True), "MOOSE")
+
+    def floating_app(self, answer="given"):
+        """A running floating assistant that asks Jarvis for a plan as the real one does in Act mode."""
+        from jarvis import floating
+        self.app._running_overlay = Mock(return_value=Mock(pid=7))
+        def ask(pid, words):
+            if answer == "away":
+                raise floating.Away("It is busy.")
+            if answer == "given":
+                for step in self.app.fast_plan(words) or []:
+                    if not self.app.fast_step(step, words)["ok"]:
+                        break
+        return patch("jarvis.floating.ask", side_effect=ask)
+
+    def test_words_after_hey_moose_run_in_the_floating_assistant(self):
+        plan = {"reply": "Chennai is in Tamil Nadu.", "spoken": "In Tamil Nadu.", "steps": [], "understood": ""}
+        self.app._brain_ready = Mock(return_value=True)
+        self.app._profile = Mock(return_value=("groq", "model", "https://api.groq.com"))
+        with self.floating_app(), patch("jarvis.brain.plan", return_value=(plan, "model")), patch("jarvis.providers.get_key", return_value="k"), \
+             patch("jarvis.skills.run", return_value="Volume set to 30%."):
+            self.assertEqual(self.app.ask_floating("where is Chennai"), {"text": "In Tamil Nadu.", "spoken": "In Tamil Nadu."})
+            self.assertEqual(self.app.ask_floating("volume 30")["spoken"], "Volume set to 30%.")
+            self.assertIsNone(self.app.fast_plan("where is Chennai"))  # typed there: it may be about the screen
+            plan.update(steps=[{"do": "desktop_task", "target": "click it", "value": ""}])
+            self.assertIn("working on it", self.app.ask_floating("click the blue button")["spoken"])
+        self.assertIsNone(self.app._floating)
+        with self.floating_app("away"):
+            self.assertEqual(self.app.ask_floating("volume 30"), {"away": "It is busy."})
+        self.app._running_overlay.return_value = None
+        self.assertIn("not running", self.app.ask_floating("volume 30")["away"])
+
+    def test_words_go_into_the_floating_bar_only_when_its_box_is_empty(self):
+        from jarvis import floating
+        class Bar:
+            def __init__(self, text="", runs=True):
+                self.text, self.runs, self.ran = text, runs, []
+            def box(self): return "box"
+            def read(self, box): return self.text
+            def write(self, box, words): self.text = words
+            def run(self):
+                if self.runs:
+                    self.ran.append(self.text)
+                return self.runs
+        bar = Bar()
+        floating.give(bar, "open YouTube", 0.05, lambda _: None)
+        self.assertEqual(bar.ran, ["open YouTube"])
+        mine, busy = Bar("my own words"), Bar(runs=False)
+        for bar, left in ((mine, "my own words"), (busy, "")):
+            with self.assertRaises(floating.Away):
+                floating.give(bar, "open YouTube", 0.05, lambda _: None)
+            self.assertEqual((bar.text, bar.ran), (left, []))
+
+    def test_gemini_hears_through_the_openrouter_key(self):
+        from jarvis import gemini, providers
+        with patch("jarvis.gemini.key", return_value=""), self.assertRaises(ValueError):
+            self.app.voice_settings(True, "gemini")
+        with patch("jarvis.gemini.key", return_value="sk-or-test"), patch("jarvis.gemini.urllib.request.build_opener") as opener, \
+             patch("jarvis.speech_turn.transcribe", return_value="from Groq"), patch("jarvis.providers.get_key", return_value="k"):
+            self.app.voice_settings(True, "gemini")
+            answer = opener.return_value.open.return_value.__enter__.return_value
+            answer.read.return_value = json.dumps({"text": " Claude open பண்ணு "}).encode()
+            self.assertEqual(self.app._hear(bytes(6400)), "Claude open பண்ணு")
+            sent = opener.return_value.open.call_args.args[0]
+            self.assertEqual(sent.full_url, "https://openrouter.ai/api/v1/audio/transcriptions")
+            self.assertEqual(json.loads(sent.data)["model"], gemini.MODEL)
+            opener.return_value.open.side_effect = OSError("sk-or-test")
+            self.assertEqual(self.app._hear(bytes(6400)), "from Groq")
+            self.assertNotIn("sk-or-test", self.app.speech_state()["trouble"])
+            opener.reset_mock()
+            self.assertEqual(self.app._hear(bytes(6400)), "from Groq")
+            opener.assert_not_called()  # it rests for a while
 
     def test_a_new_build_offers_a_restart(self):
         with patch.object(Assistant, "_installed_build", side_effect=[(1, 1), (2, 1), None]):
@@ -1219,10 +1597,12 @@ class JarvisTest(unittest.TestCase):
     def test_teams_request_words(self):
         from jarvis.teams import parse
         for text, wanted in {
-            "open teams go to arun mani D chat and send hi": ("arun mani D", "hi"),
-            "Hey Jarvis, open Teams and send hi to Arun Mani D": ("Arun Mani D", "hi"),
-            "send see you at 5 to Ravi Kumar on Teams": ("Ravi Kumar", "see you at 5"),
-            "teams la arun ku hi anuppu": ("arun", "hi"),
+            "open teams go to arun mani D chat and send hi": ("arun mani D", "hi", "Teams"),
+            "Hey Jarvis, open Teams and send hi to Arun Mani D": ("Arun Mani D", "hi", "Teams"),
+            "send see you at 5 to Ravi Kumar on Teams": ("Ravi Kumar", "see you at 5", "Teams"),
+            "send hi to Ravi Kumar on WhatsApp": ("Ravi Kumar", "hi", "WhatsApp"),
+            "send whatsapp is down to Ravi on Teams": ("Ravi", "whatsapp is down", "Teams"),
+            "teams la arun ku hi anuppu": ("arun", "hi", "Teams"),
             "open teams and send a message": None,
             "open Teams & calc.exe": None,
             "open teams go to Ravi chat and send hi. Stop before sending": None,
@@ -1230,19 +1610,17 @@ class JarvisTest(unittest.TestCase):
         }.items():
             self.assertEqual(parse(text), wanted, text)
 
-    def test_teams_message_asks_first_and_logs_no_content(self):
+    def test_teams_message_without_a_model_asks_first_and_logs_no_content(self):
         words = "open teams go to arun mani D chat and send hi"
-        with patch("jarvis.teams.windows_control.visible_window", return_value=1), \
-                patch("jarvis.teams._deliver_on_com_thread", return_value="Sent to arun mani D on Teams: hi") as deliver:
-            self.app._window.create_confirmation_dialog.return_value = False
-            self.assertIn("Nothing was sent", self.app.chat(words))
-            deliver.assert_not_called()
-            self.app._window.create_confirmation_dialog.return_value = True
-            self.assertEqual(self.app.ask(words)["route"], "Windows")
-            deliver.assert_called_once_with("arun mani D", "hi")
-        question = self.app._window.create_confirmation_dialog.call_args.args[1]
+        deliver = self.sender("Sent to arun mani D on Teams: hi")
+        question = self.app.chat(words)
         self.assertIn("arun mani D", question)
-        self.assertIn("hi", question)
+        self.assertIn("“hi”", question)
+        self.assertIn("Nothing was sent", self.app.chat("no"))
+        deliver.assert_not_called()
+        self.assertEqual(self.app.ask(words)["route"], "Windows")
+        self.app.ask("yes")
+        deliver.assert_called_once_with("arun mani D", "hi")
         self.assertNotIn("arun", json.dumps(self.app.history()).casefold())
 
     def teams_window(self, **changes):
@@ -1251,7 +1629,7 @@ class JarvisTest(unittest.TestCase):
             names = ["Chat Arun Mani Daniel You: ok", "Chat Arun Mani D (You) You: ok", "Group chat Arun team x"]
             opened = "Someone Else"
             title_after = "Arun Mani D (You)"
-            box, sent, front, steal = "", [], True, False
+            box, sent, front, steal, app = "", [], True, False, "Teams"
             def title(self): return f"Chat | {self.opened} | Microsoft Teams"
             def rows(self): return [(name, name) for name in self.names]
             def show_chats(self): pass
@@ -1280,6 +1658,7 @@ class JarvisTest(unittest.TestCase):
             "existing draft": dict(box="half written"),
             "another app in front": dict(front=False),
             "not in the list": dict(names=["Chat Ravi hello"]),
+            "only a similar name": dict(names=["Chat Aruna Money hello"], title_after="Aruna Money"),
             "ambiguous": dict(names=["Chat Arun Mani D one", "Chat Arun Mani D two"]),
         }
         with patch("jarvis.teams.wait_for", side_effect=lambda check, seconds: check()):
@@ -1301,6 +1680,44 @@ class JarvisTest(unittest.TestCase):
                     spoil(window)
                 with self.subTest(label), self.assertRaises(teams.Stopped):
                     teams.deliver(window, "Arun Mani D", "hi", interrupted)
+                self.assertEqual(window.sent, [])
+
+    def test_whatsapp_delivery_checks_the_chat_before_sending(self):
+        from jarvis import teams, whatsapp
+        class Fake:
+            app, chats, opens = "WhatsApp", ["Ravi Kumar 2:11 pm ok", "Ravi Kumaran Yesterday hi", "Priya 08/04/2026 x"], None
+            def __init__(self): self.opened, self.box, self.sent, self.front, self.search = "", "", [], True, ""
+            def activate(self): pass
+            def title(self): return self.opened
+            def find(self, words): self.search = words
+            def rows(self): return [("Chats", 0)] + [(row, row) for row in self.chats if self.search.casefold() in row.casefold()]
+            def names(self): return [name for row, _ in self.rows() if (name := whatsapp.name_in(row))]
+            def open_row(self, row, name): self.opened = self.opens or name
+            def compose(self): return "box"
+            def text(self, box): return self.box
+            def in_front(self): return self.front
+            def focus(self, box): pass
+            def ready(self, box): return self.front
+            def send(self): self.sent, self.box = [*self.sent, (self.opened, self.box)], ""
+        def typing(text): window.box = text
+        window = Fake()
+        self.assertEqual(whatsapp.deliver(window, "ravi kumar", "hi", typing), "Sent to ravi kumar on WhatsApp: hi")
+        self.assertEqual(window.sent, [("Ravi Kumar", "hi")])
+        with patch("jarvis.whatsapp.wait_for", side_effect=lambda check, seconds: check()), patch("jarvis.teams.wait_for", side_effect=lambda check, seconds: check()):
+            for person, close in {"Pria": "Priya", "Ravee Kumarr": "Ravi Kumar"}.items():
+                window = Fake()
+                with self.assertRaises(teams.Unsure) as raised:
+                    whatsapp.deliver(window, person, "hi", typing)
+                self.assertEqual((raised.exception.name, window.sent, window.opened), (close, [], ""))
+            for label, (person, changes) in {
+                "nobody": ("Xavier", {}), "first name of two": ("Ravi", {}), "wrong chat opened": ("Priya", {"opens": "Ravi Kumar"}),
+                "draft": ("Priya", {"box": "half"}), "another app in front": ("Priya", {"front": False}),
+            }.items():
+                window = Fake()
+                for name, value in changes.items():
+                    setattr(window, name, value)
+                with self.subTest(label), self.assertRaises(teams.Stopped):
+                    whatsapp.deliver(window, person, "hi", typing)
                 self.assertEqual(window.sent, [])
 
     def test_multi_step_task_is_handed_to_the_running_engine(self):
@@ -1445,7 +1862,7 @@ class JarvisTest(unittest.TestCase):
         self.assertIn("Hello, Ajay", self.app.chat("Hi"))
         self.assertEqual(self.app.chat("Explain databases"), "Sample reply")
         self.assertEqual(self.app.chat("Again"), "Sample reply")
-        self.assertEqual(len(calls[-1]["messages"]), 4)
+        self.assertEqual(len(calls[-1]["messages"]), 6)  # the system text, two exchanges and the question
         self.assertIn("9 reported tokens", self.app.history()[0]["detail"])
         self.assertNotIn(
             "Explain databases", self.app._db.read_bytes().decode("latin1")
@@ -1473,6 +1890,14 @@ class JarvisTest(unittest.TestCase):
         self.assertTrue(config["confirmAll"] and config["pauseOnInput"])
         self.assertEqual(config["model"]["provider"], "custom")
         self.assertEqual(config["customAddress"], kwargs["env"]["OPENSKYDIVE_API_BASE"])
+        self.assertEqual((config["voiceOn"], config["voiceSource"]), (False, "dictation"))
+        # The voice that the person chose in the assistant's own Settings is still there after the next start with the same model.
+        (folder / "settings.json").write_text(json.dumps({**config, "voiceOn": True, "voiceSource": "gemini", "micOn": True}))
+        for model, kept in (("local-vision", (True, "gemini", True)), ("another", (False, "dictation", False))):
+            with patch("jarvis.providers.get_key", return_value=""), patch("jarvis.app.subprocess.Popen"):
+                self.app._launch_overlay(Path("engine/openskydive.exe"), "custom", model, "http://localhost:1234/v1")
+            config = json.loads((folder / "settings.json").read_text())
+            self.assertEqual((config["voiceOn"], config["voiceSource"], config["micOn"]), kept)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Hey Jarvis. Everything that waits for the phrase runs on this PC: a small model scores the sound, and Windows speech gives a second opinion."""
+"""Hey Jarvis, and Hey Moose for the floating assistant. All that waits for a phrase runs on this PC: small models score the sound, and Windows speech gives a second opinion."""
 import audioop
 import base64
 import os
@@ -6,6 +6,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import winreg
 from collections import deque
 from contextlib import closing
@@ -20,6 +21,8 @@ BLOCK = 1280  # samples in 80 ms
 # The model alone missed one in six with Indian voices, and Windows alone took every second ordinary sentence for the phrase.
 # A high score is enough. With a low one, Windows has to hear the phrase too.
 SURE, MAYBE = 0.5, 0.02
+LIKELY = 0.7  # for Hey Moose, where Windows speech has to agree too
+SETTLE = 0.15  # seconds until Jarvis's own voice has left the speaker
 # Windows speech: says "Yes?", checks an unsure phrase and takes dictation. One request per line on stdin, one answer per line.
 HELPER = r"""
 $ErrorActionPreference = 'Stop'
@@ -32,8 +35,11 @@ try {
   $r.LoadGrammar([System.Speech.Recognition.DictationGrammar]::new())
   $words=@{
     wake='Hey Jarvis','Hello Jarvis','Hi Jarvis','AJ Jarvis','Hey AJ Jarvis'
+    moose='Hey Moose','Hello Moose','Hi Moose'
     other='Hey Travis','Hello Travis','Hey Charles','Hello Charles','Hey George','Hello George','Hello Janice','Hello Jasmine','Hey Jeremy',
-      'Hey James','Hey Alexa','Hey Siri','Okay Google','Hey just','Hey guys','Hello service','the service','jar of','the jar','open the jar','the office','nervous','harvest','journey'
+      'Hey James','Hey Alexa','Hey Siri','Okay Google','Hey just','Hey guys','Hello service','the service','jar of','the jar','open the jar','the office','nervous','harvest','journey',
+      'Hello','Hey','Hi','Yes','No','Okay','Amma','Appa','Anna','Hey moon','Hey mouse','Hey who','Hey you','Hey man','Hey mom','Hey dude','Hey boss','Hey Bruce','Hey Lucy','Hey Maya','Hey Muthu',
+      'the news','the moon','the mouse','the movies','moves','move','music','play music','may lose','lose','use','use this','whose','who is','shoes','juice','news','Thank you','Good morning','Her dog','Come here'
   }
   foreach ($name in $words.Keys) {
     $g=[System.Speech.Recognition.Grammar]::new([System.Speech.Recognition.GrammarBuilder]::new([System.Speech.Recognition.Choices]::new([string[]]$words[$name])))
@@ -63,12 +69,12 @@ try {
       else { [Console]::WriteLine('MISSED') }
     } else {
       $sound=[IO.MemoryStream]::new([Convert]::FromBase64String($line))
-      $best=0
+      $best=@{wake=0;moose=0;other=0}
       try {
         $judge.SetInputToAudioStream($sound,$format)
-        while ($heard=$judge.Recognize()) { if ($heard.Grammar.Name -eq 'wake' -and $heard.Confidence -gt $best) { $best=$heard.Confidence } }
+        while ($heard=$judge.Recognize()) { if ($heard.Confidence -gt $best[$heard.Grammar.Name]) { $best[$heard.Grammar.Name]=$heard.Confidence } }
       } catch { } finally { $judge.SetInputToNull(); $sound.Dispose() }
-      [Console]::WriteLine($(if ($best -ge 0.5) {'WAKE'} else {'OTHER'}))
+      [Console]::WriteLine($(if ($best.wake -ge 0.5 -and $best.wake -ge $best.moose -and $best.wake -gt $best.other) {'WAKE'} elseif ($best.moose -ge 0.7 -and $best.moose -gt $best.other) {'MOOSE'} else {'OTHER'}))
     }
   }
 } finally { $r.Dispose(); $judge.Dispose(); $s.Dispose() }
@@ -108,8 +114,41 @@ class Model:
         return float(self._wake.run(None, {self._input: self._features[None]})[0].squeeze()) if self._seen > 6 else 0.0
 
 
-def wait_wake(blocks, model, agrees, near=lambda score: None):
-    """True when the phrase is in the blocks of sound, False when they end. ``agrees`` is the second opinion on the last two seconds."""
+def moose(model):
+    """A function that says, 0 to 1, how much the last second sounded like "Hey Moose". One layer on the features of the Hey Jarvis model,
+    trained with computer voices. Voices left out of the training were heard 166 times out of 180, with 32 of 840 other short calls let through."""
+    import numpy as np
+    with np.load(Path(__file__).resolve().parent / "moose.npz") as saved:
+        mean, spread, weights, start = (saved[name] for name in ("mean", "spread", "weights", "start"))
+    return lambda: float(1 / (1 + np.exp(-((model._features[-10:].ravel() - mean) / spread @ weights + start))))
+
+
+class ShortCall:
+    """Hears "Hey Moose": a short call with silence around it, that the small model and Windows speech both take for the name."""
+
+    def __init__(self, voice, likely, judge):
+        self._voice, self._likely, self._judge, self._best = voice, likely, judge, 0.0
+        self._sound, self._spoken, self._quiet = deque(maxlen=31), 0, 0
+
+    def __call__(self, block):
+        self._sound.append(block)
+        if self._voice(block) >= 0.5:
+            self._spoken, self._quiet = self._spoken + 1, 0
+            return False
+        self._quiet += 1
+        if not self._spoken:
+            return False
+        self._best = max(self._best, self._likely()) if self._quiet > 2 else 0.0
+        if self._quiet < 5:
+            return False
+        spoken, self._spoken = self._spoken, 0
+        return 3 <= spoken <= 18 and self._best >= LIKELY and self._judge(b"".join(list(self._sound)[-(spoken + 13):])) == "MOOSE"
+
+
+def wait_wake(blocks, model, agrees, near=lambda score: None, call=None):
+    """True when the phrase is in the blocks of sound, "MOOSE" when ``call`` hears the other one, False when they end.
+
+    ``agrees`` is the second opinion on the last two seconds."""
     sound, best, left = deque(maxlen=28), 0.0, 0
     model.reset()
     for block in blocks:
@@ -117,6 +156,8 @@ def wait_wake(blocks, model, agrees, near=lambda score: None):
         score = model.score(block)
         if score >= SURE:
             return True
+        if call and call(block):
+            return "MOOSE"
         if left:
             best, left = max(best, score), left - 1
             if left == 4 and agrees(b"".join(sound)):  # the phrase has ended
@@ -131,7 +172,9 @@ def wait_wake(blocks, model, agrees, near=lambda score: None):
 class Listener:
     """Waits for the phrase in a thread of its own. Events come one per line, and a reply line moves a conversation on."""
 
-    def __init__(self, cloud):
+    def __init__(self, cloud, moose=False):
+        self.since = None  # when the person may have begun to speak
+        self._moose = moose
         self.stdout = self.stdin = self
         self._cloud, self._over = cloud, threading.Event()
         self._events, self._replies = queue.Queue(), queue.Queue()
@@ -174,35 +217,53 @@ class Listener:
                     return
                 yield block
 
-    def _agrees(self, sound):
+    def _judge(self, sound):
         # A quiet voice from across the room, brought to the level of a near one.
         peak = audioop.max(sound, 2) or 1
-        return self._help(base64.b64encode(audioop.mul(sound, 2, min(8.0, max(1.0, 12000 / peak)))).decode()) == "WAKE"
+        return self._help(base64.b64encode(audioop.mul(sound, 2, min(8.0, max(1.0, 12000 / peak)))).decode())
+
+    def _agrees(self, sound):
+        return self._judge(sound) == "WAKE"
+
+    def _goes_on(self, blocks):
+        """Whether the person goes straight on after the phrase, as in "Hey Jarvis, open YouTube". Then "Yes?" would cut them off."""
+        voice = speech_turn.Voice()
+        return all([voice(block) >= 0.5 for _, block in zip(range(4), blocks)][1:])
 
     def _run(self):
         try:
             model = Model()
             if self._helper.stdout.readline().strip() != b"UP":
                 raise RuntimeError("Windows speech did not start.")
-            while not self._over.is_set():
-                self._tell("READY")
-                with closing(self._blocks()) as blocks:  # lets go of the microphone before the question is recorded
-                    if not wait_wake(blocks, model, self._agrees, lambda score: self._tell(f"NEAR {round(100 * score)}")):
-                        break
-                self._tell("WAKE")
-                self._help("SAY")
-                while True:
-                    self._tell("RECORD" if self._cloud else "LISTEN")
-                    if not self._cloud:
-                        self._tell(self._help("HEAR"))
-                    if self._replies.get() != "AGAIN":
-                        break
+            with speech_turn.microphone_open():
+                self._talk(model)
         except Exception:  # whatever it is, the page says that the microphone stopped and starts a new listener
             pass
         finally:
             self._over.set()
             self._helper.terminate()
             self._tell("")
+
+    def _talk(self, model):
+        while not self._over.is_set():
+            self._tell("READY")
+            call = ShortCall(speech_turn.Voice(), moose(model), self._judge) if self._moose else None
+            with closing(self._blocks()) as blocks:
+                if not (woken := wait_wake(blocks, model, self._agrees, lambda score: self._tell(f"NEAR {round(100 * score)}"), call)):
+                    break
+                self.since = time.monotonic()
+                self._tell("FLOAT" if woken == "MOOSE" else "WAKE")
+                goes_on = self._cloud and woken is True and self._goes_on(blocks)
+            if not goes_on:
+                self._help("SAY")
+                self.since = time.monotonic() + SETTLE
+            while True:
+                self._tell("RECORD" if self._cloud else "LISTEN")
+                if not self._cloud:
+                    self._tell(self._help("HEAR"))
+                if self._replies.get() != "AGAIN":
+                    break
+                self.since = time.monotonic() + SETTLE
 
 
 def microphone():
@@ -232,8 +293,11 @@ def check():
     listener = Listener.__new__(Listener)
     try:
         model = Model()
+        speech_turn.has_voice(bytes(32000))
         for _ in range(20):
             score = model.score(bytes(2 * BLOCK))
+        if moose(model)() >= LIKELY:
+            return 2
         import sounddevice
         sounddevice.query_hostapis()
         listener._helper = _helper()
@@ -250,7 +314,7 @@ def _helper():
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
 
-def start(cloud=False):
+def start(cloud=False, moose=False):
     if not (MODELS / "hey_jarvis_v0.1.onnx").is_file():
         raise ValueError("The Hey Jarvis model is missing. Run scripts\\setup-jarvis.ps1 and build the app again.")
-    return Listener(cloud)
+    return Listener(cloud, moose)

@@ -22,7 +22,7 @@ APPS = {
         "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows",
         "olk.exe",
     ),
-    "WhatsApp": ("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", "whatsapp.exe"),
+    "WhatsApp": ("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", "whatsapp.root.exe"),
     "Word": ("Microsoft.Office.WINWORD.EXE.15", "winword.exe"),
     "Excel": ("Microsoft.Office.EXCEL.EXE.15", "excel.exe"),
     "PowerPoint": ("Microsoft.Office.POWERPNT.EXE.15", "powerpnt.exe"),
@@ -364,7 +364,18 @@ def visible_window(executable):
 
 def _focused(executable):
     hwnd = win32gui.GetForegroundWindow()
-    return bool(hwnd and not win32gui.IsIconic(hwnd) and _matches(hwnd, executable))
+    if not hwnd or win32gui.IsIconic(hwnd):
+        return False
+    return _matches(hwnd, executable) or _page_of(hwnd, executable)
+
+
+def _page_of(hwnd, executable):
+    """Whether this is the web page inside the app. WhatsApp's page has a top window of its own, in another process."""
+    try:
+        owner = psutil.Process(win32process.GetWindowThreadProcessId(hwnd)[1])
+        return owner.name().casefold() == "msedgewebview2.exe" and any(parent.name().casefold() == executable for parent in owner.parents())
+    except (win32gui.error, psutil.Error, OSError, TypeError, ValueError):
+        return False
 
 
 def _activate(hwnd, original):

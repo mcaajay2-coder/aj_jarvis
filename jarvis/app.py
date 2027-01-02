@@ -18,7 +18,7 @@ import webview
 import win32gui
 
 from jarvis import providers, routing
-from jarvis import windows_control, shared, google_mcp, handsfree, speech_turn, teams, handoff, brain, skills, browser_tabs, fast_server, quick, web, phrases, voices
+from jarvis import windows_control, shared, google_mcp, handsfree, speech_turn, teams, handoff, hearing, brain, skills, browser_tabs, fast_server, quick, web, phrases, voices, sarvam, gemini, floating
 from jarvis.ocr import read_preview
 from jarvis.workspace import TEXT, extract, read_text, safe_path, save_text
 
@@ -26,6 +26,12 @@ ASSETS = Path(__file__).resolve().parent
 PROJECT = ASSETS.parent
 DATA = Path(os.environ["LOCALAPPDATA"]) / "AJ Jarvis"
 IDLE_SECONDS = 60
+ANSWER_SECONDS = 90  # a question about a message waits this long for yes or no
+KEPT = 5  # exchanges of an earlier run that a new one starts with
+YES = re.compile(r"(?:yes|yeah|yep|ok|okay|sure|correct|right|send|send it|go ahead|aama?|aamam?|seri|sari|anuppu|ஆமா|ஆமாம்|ஆம்|சரி|ஓகே|அனுப்பு|அனுப்புங்க|எஸ்)(?:[ ,]+(?:yes|ok|send|send it|please|anuppu|அனுப்பு|அனுப்புங்க|pannu|பண்ணு))?", re.I)
+NO = re.compile(r"(?:no|nope|cancel|stop|don'?t|don'?t send|do not send|illa|illai|vend?aam|vendam|இல்ல|இல்லை|வேண்டாம்|நோ|கேன்சல்)(?:[ ,]+(?:no|cancel|don'?t send|வேண்டாம்|vendam))?", re.I)
+# Words with which a person asks for a message. Without one nothing is sent unasked, whatever the plan says.
+SENDS = re.compile(r"\b(?:send|sent|message|msg|(?:tell|ask)(?! (?:me|us)\b)|text|reply|inform|say|write|whats ?app|teams|anupp\w*|soll\w*)\b|அனுப்ப|சொல்ல|மெசேஜ்|செய்தி", re.I)
 
 
 def realign_webview(hwnd):
@@ -68,9 +74,14 @@ class Assistant:
         self._waiting = False  # the listener waits for the wake phrase
         self._opened_at = 0.0
         self._near_at = 0.0
+        self._sarvam_rests, self._sarvam_trouble = 0.0, ""
         self._cancel_voice = threading.Event()
         self._window = None
         self._turns = []
+        self._turn_at = 0.0
+        self._recalled = False
+        self._floating = None  # the spoken request that the floating assistant works on
+        self._asked = None  # a message that waits for yes or no
         self._chat_lock = threading.Lock()
         self._chat_epoch = 0
         self._vision_retry = 0.0
@@ -87,7 +98,10 @@ class Assistant:
                 CREATE VIRTUAL TABLE IF NOT EXISTS library USING fts5(name, body);
                 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, at TEXT, title TEXT, detail TEXT);
                 CREATE TABLE IF NOT EXISTS chats(id INTEGER PRIMARY KEY, stamp INTEGER, payload BLOB);
+                CREATE TABLE IF NOT EXISTS people(app TEXT, heard TEXT, name TEXT NOT NULL, PRIMARY KEY(app,heard));
             """)
+            if "told" not in {row[1] for row in db.execute("PRAGMA table_info(memory)")}:
+                db.execute("ALTER TABLE memory ADD COLUMN told INTEGER NOT NULL DEFAULT 0")  # 1: goes along with every request
         (data / "Workspace").mkdir(exist_ok=True)
 
     @contextmanager
@@ -226,8 +240,7 @@ class Assistant:
                         ),
                     ],
                 )
-            self._turns.clear()
-            self._chat_epoch += 1
+            self.clear_chat()
         self._event("Model selected", providers.CATALOG[pid]["name"])
         return "Model saved."
 
@@ -263,7 +276,144 @@ class Assistant:
         with self._lock:
             self._chat_epoch += 1
             self._turns.clear()
+            self._asked, self._recalled = None, True
+            self._set("chat-since", int(time.time() * 1000))
         return True
+
+    def _recall(self):
+        """Start with the last exchanges of the previous run, so that a restart does not end a conversation."""
+        with self._lock:
+            if self._recalled:
+                return
+            self._recalled = True
+            # Older than half a day is another conversation.
+            since = max(self._get("chat-since", 0), int((time.time() - 43200) * 1000))
+            with self._connect() as db:
+                kept = shared.last_exchanges(db, since, KEPT)
+            self._turns[:0] = [turn for question, answer in kept
+                               for turn in ({"role": "user", "content": question}, {"role": "assistant", "content": answer})]
+
+    def _keep(self, text, answer, epoch):
+        with self._lock:
+            if epoch == self._chat_epoch:
+                self._turns = [*self._turns, {"role": "user", "content": text}, {"role": "assistant", "content": answer}][-40:]
+                self._turn_at = time.monotonic()
+
+    def _expects(self):
+        """Whether Jarvis has just asked something, so that "Hi" can be the answer and not a greeting."""
+        with self._lock:
+            return bool(self._turns and time.monotonic() - self._turn_at < 180 and self._turns[-1]["role"] == "assistant"
+                        and isinstance(self._turns[-1]["content"], str) and "?" in self._turns[-1]["content"][-300:])
+
+    def _facts(self):
+        with self._connect() as db:
+            rows = db.execute("SELECT name,body FROM memory WHERE told=1 ORDER BY id DESC LIMIT 20").fetchall()
+        return [f"{name}: {body}"[:160] for name, body in rows][::-1]
+
+    def remember(self, name, fact, said):
+        """Keep a fact that goes along with every later request."""
+        if not name or not fact:
+            raise skills.Failed("Tell me what to remember.")
+        if not re.search(r"\b(?:remember|note|keep in mind|don'?t forget|save|nyabagam|gnabagam|ninaiv\w*)\b|ஞாபக|நினைவ|மறக்காத|சேவ்|நோட்", said, re.I):
+            raise skills.Failed("I only keep what you ask me to remember.")
+        if re.search(r"\b(?:password|passcode|otp|pin|cvv|card number|api key)\b|பாஸ்வேர்ட்", name + " " + fact, re.I):
+            raise skills.Failed("I don't keep passwords, PINs or card numbers.")
+        with self._connect() as db:
+            db.execute("DELETE FROM memory WHERE told=1 AND name=? COLLATE NOCASE", (name[:80],))
+            db.execute("INSERT INTO memory(name,body,told) VALUES (?,?,1)", (name[:80], fact[:300]))
+        return f"I will remember: {fact[:300]}"
+
+    def message_settings(self):
+        with self._connect() as db:
+            people = db.execute("SELECT app,heard,name FROM people ORDER BY name,app").fetchall()
+        return {"direct": self._get("send-directly", False), "people": [dict(zip(("app", "heard", "name"), row)) for row in people]}
+
+    def send_directly(self, enabled):
+        """Whether Jarvis sends a message that was asked for without asking once more."""
+        self._set("send-directly", bool(enabled))
+
+    def forget_person(self, app, heard):
+        with self._connect() as db:
+            db.execute("DELETE FROM people WHERE app=? AND heard=?", (app, heard))
+
+    def _asked_for(self, person, said):
+        """Whether the newest message, or the one that Jarvis asked back about, asks to send something, and the user named this
+        person. A plan alone is not enough: an earlier answer can quote a web page."""
+        with self._lock:
+            words = [turn["content"] for turn in self._turns if turn["role"] == "user" and isinstance(turn["content"], str)][-KEPT:] + [said]
+        asking = words[-3:] if self._expects() else [said]
+        name = hearing.shape(person).replace("a", "")
+        return (bool(name) and any(name in hearing.shape(text).replace("a", "") for text in words)
+                and any(SENDS.search(text) for text in asking))
+
+    def send_message(self, app, person, body, said, confirm=None):
+        """Send one message on Teams or WhatsApp. Without ``confirm`` a doubt becomes a question in the chat."""
+        heard, body = " ".join(person.split()), " ".join(body.split())
+        if not heard or not body:
+            raise skills.Failed("Tell me who gets the message and what it says.")
+        with self._connect() as db:
+            row = db.execute("SELECT name FROM people WHERE app=? AND heard=?", (app, heard.casefold())).fetchone()
+        name = row[0] if row else heard
+        if self._get("send-directly", False) and self._asked_for(heard, said):
+            return self._send(app, name, body, heard, confirm)
+        if confirm is None:
+            if self._asked_for(heard, said):
+                # Find the chat first, so that one question holds the right name.
+                found, trouble = teams.find(app, name, self._root())
+                if trouble:
+                    return trouble
+                name = found
+            return self._ask_to_send(app, name, body, heard, f"Send this to {name} on {app}? “{body}”")
+        if not confirm(f"Send this {app} message?", f"To: {name}\n\n{body}"):
+            return "Cancelled. Nothing was sent."
+        return self._send(app, name, body, heard, confirm)
+
+    def _ask_to_send(self, app, name, body, heard, question):
+        with self._lock:
+            self._asked = {"app": app, "name": name, "body": body, "heard": heard, "until": time.monotonic() + ANSWER_SECONDS}
+        # Spoken, every word delays the answer. The whole message is on the screen.
+        spoken = f"Send “{body}” to {name}?" if len(body.split()) <= 8 else f"Send it to {name}?"
+        return {"text": question + " Say yes or no.", "spoken": spoken, "asks": True}
+
+    def _send(self, app, name, body, heard, confirm=None):
+        started = time.monotonic()
+        try:
+            sent = teams.send(app, name, body, self._root())
+        except teams.Unsure as close:
+            self._event(f"{app} message", f"Asked about the name · {time.monotonic() - started:.2f}s")
+            if confirm is None:
+                return self._ask_to_send(app, close.name, body, heard, f"Did you mean {close.name}? I will send “{body}” on {app}.")
+            if not confirm(f"Send this {app} message?", f"To: {close.name}\n\n{body}"):
+                return "Cancelled. Nothing was sent."
+            name = close.name
+            try:
+                sent = teams.send(app, name, body, self._root())
+            except teams.Unsure as other:
+                sent = str(other)
+        done = sent.startswith("Sent to ")
+        # The recipient and the message stay out of the activity log.
+        self._event(f"{app} message", f"{'Sent' if done else 'Not confirmed as sent'} · {time.monotonic() - started:.2f}s")
+        if done and heard.casefold() != name.casefold():
+            with self._connect() as db:
+                db.execute("INSERT OR REPLACE INTO people VALUES (?,?,?)", (app, heard.casefold(), name))
+        return {"text": sent, "spoken": f"Sent to {name}."} if done else sent
+
+    def _settle(self, text):
+        """Take yes or no for the message that waits. None when this is something else, which also drops the message."""
+        with self._lock:
+            waits, self._asked, epoch = self._asked, None, self._chat_epoch
+        if not waits or time.monotonic() > waits["until"]:
+            return None
+        words = " ".join(re.sub(r"[.,!?\"“”]+", " ", text).split())
+        if NO.fullmatch(words):
+            done = "Cancelled. Nothing was sent."
+        elif YES.fullmatch(words):
+            done = self._send(waits["app"], waits["name"], waits["body"], waits["heard"])
+        else:
+            return None
+        more = done if isinstance(done, dict) else {"text": done}
+        self._keep(text, more["text"], epoch)
+        return {"text": more["text"], "route": waits["app"], "spoken": more.get("spoken") or more["text"]}
 
     def chat(self, text, attachment=""):
         return self.ask(text, attachment)["text"]
@@ -317,7 +467,7 @@ class Assistant:
             raise ValueError("A model request is already running.")
         started = time.monotonic()
         try:
-            found, used = brain.plan(text, turns, model, url, providers.get_key("groq", url))
+            found, used = brain.plan(text, turns, model, url, providers.get_key("groq", url), self._facts())
         except ValueError as exc:
             self._event("Model request failed", f"Groq · {time.monotonic() - started:.1f}s")
             raise ValueError(f"Groq · {exc}") from None
@@ -329,24 +479,25 @@ class Assistant:
         if not found["steps"] and web.timely(text) and not found["reply"].rstrip().endswith("?"):
             found = {**found, "steps": [{"do": "look_up", "target": text, "value": ""}]}
         thought = time.monotonic() - started
+        meant = found.get("understood") or text
+        if len(meant) > 2 * len(text) + 60:  # a correction, not another message
+            meant = text
         with self._lock:
             if epoch != self._chat_epoch:
                 raise ValueError("Conversation cleared or model changed. The previous reply was discarded.")
         done = skills.run_all(
-            found["steps"], said=text, workspace=self._root(), app=self,
+            found["steps"], said=text, workspace=self._root(), app=self, inline=True,
             confirm=lambda title, message: self._window.create_confirmation_dialog(title, message),
         )
         results = " ".join(step["text"] for step in done)
         # "Let me check." says nothing more once the answer is there.
-        checked = bool(done) and all(step["do"] == "look_up" and step["ok"] for step in done)
+        checked = bool(done) and all(step["do"] == "look_up" and step["ok"] or step["do"] in {"teams_message", "whatsapp_message", "remember"} for step in done)
         answer = "\n".join(filter(None, ["" if checked else found["reply"], results]))
-        with self._lock:
-            if epoch == self._chat_epoch:
-                self._turns = [*self._turns, {"role": "user", "content": text}, {"role": "assistant", "content": answer}][-40:]
+        self._keep(meant, answer, epoch)
         # Skill names and times only: the words of the request stay out of the activity log.
         self._event("Jarvis plan", f"{thought:.2f}s thinking · " + (
-            ", ".join(f"{step['do']} {'ok' if step['ok'] else 'failed'} {step['ms']} ms" for step in done) or "answered"))
-        return {"text": answer, "reply": found["reply"], "steps": done, "route": "Groq", "model": used,
+            ", ".join(f"{step['do']} {'ok' if step['ok'] else 'asked' if step.get('asks') else 'failed'} {step['ms']} ms" for step in done) or "answered"))
+        return {"text": answer, "reply": "" if checked else found["reply"], "understood": meant, "steps": done, "route": "Groq", "model": used,
                 "thought": round(thought, 2), "spoken": " ".join([*(step.get("spoken") or step["text"] for step in done),
                                     # A reading comes with advice, which is worth hearing. Other replies only announce the step.
                                     *([found["spoken"]] if any(step["do"] == "system_info" for step in done) else [])])
@@ -402,18 +553,30 @@ class Assistant:
     def _do_plain(self, text, steps):
         """Carry out a request that no model had to read."""
         epoch = self._chat_epoch
-        done = skills.run_all(steps, said=text, workspace=self._root(), app=self,
+        done = skills.run_all(steps, said=text, workspace=self._root(), app=self, inline=True,
                               confirm=lambda title, message: self._window.create_confirmation_dialog(title, message))
         answer = "\n".join(step["text"] for step in done)
-        with self._lock:
-            if epoch == self._chat_epoch:
-                self._turns = [*self._turns, {"role": "user", "content": text}, {"role": "assistant", "content": answer}][-40:]
-        self._event("Done on this PC", ", ".join(f"{step['do']} {'ok' if step['ok'] else 'failed'} {step['ms']} ms" for step in done))
+        self._keep(text, answer, epoch)
+        self._event("Done on this PC", ", ".join(f"{step['do']} {'ok' if step['ok'] else 'asked' if step.get('asks') else 'failed'} {step['ms']} ms" for step in done))
         return {"text": answer, "reply": "", "steps": done, "route": "Groq" if any(step["do"] == "look_up" for step in done) else "Windows",
                 "spoken": " ".join(step.get("spoken") or step["text"] for step in done)}
 
     def fast_plan(self, text):
         """The steps of a request typed in the desktop assistant, or None when that assistant should do it itself."""
+        # What was said after Hey Moose is answered aloud too. A typed question stays with the assistant.
+        spoken = self._floating if self._floating and self._floating["text"] == text.strip() else None
+        steps = None
+        try:
+            steps = self._fast_steps(text, spoken)
+        finally:
+            if spoken:
+                spoken["left"] = len(steps or [])
+                if not steps:
+                    spoken["over"].set()
+                spoken["taken"].set()
+        return steps
+
+    def _fast_steps(self, text, spoken):
         smart = self._brain_ready()
         if steps := self._plain(text, smart):
             return [{**step, "title": skills.title(step)} for step in steps]
@@ -425,7 +588,9 @@ class Assistant:
             found, _ = brain.plan(text, [], model, url, providers.get_key("groq", url))
         except ValueError:
             return None
-        # A question may be about the screen, which only the desktop assistant sees.
+        if spoken and found and not found["steps"] and found["reply"]:
+            return [{"do": "say", "text": found["reply"], "spoken": found["spoken"], "title": "Answer"}]
+        # A typed question may be about the screen, which only the desktop assistant sees.
         if not found or not found["steps"] or any(step["do"] == "desktop_task" for step in found["steps"]):
             return None
         self._event("Desktop request planned", f"{time.monotonic() - started:.2f}s · {len(found['steps'])} steps")
@@ -436,7 +601,16 @@ class Assistant:
             # The person is in another window, so the question has to come to the front by itself.
             import win32api
             return win32api.MessageBox(0, message, title, 0x1 | 0x20 | 0x10000 | 0x40000) == 1
-        done = skills.run_all([step], said=text, workspace=self._root(), app=self, confirm=confirm)[0]
+        if step["do"] == "say":
+            done = {"do": "say", "ok": True, "ms": 0, "text": step["text"], "spoken": step.get("spoken")}
+        else:
+            done = skills.run_all([step], said=text, workspace=self._root(), app=self, confirm=confirm)[0]
+        spoken = self._floating
+        if spoken and spoken["text"] == text.strip():
+            spoken["said"].append(done.get("spoken") or done["text"])
+            spoken["left"] -= 1
+            if not done["ok"] or spoken["left"] <= 0:
+                spoken["over"].set()
         self._event("Desktop fast step", f"{done['do']} {'ok' if done['ok'] else 'failed'} {done['ms']} ms")
         return done
 
@@ -480,9 +654,18 @@ class Assistant:
                 "Use a single screen preview without a document attachment."
             )
         if not attachment and not image:
-            smart = self._brain_ready()
+            self._recall()
+            if settled := self._settle(text):
+                return settled
+            smart, epoch = self._brain_ready(), self._chat_epoch
+            # What answers a question of Jarvis belongs to the planner, which knows the question.
+            if smart and self._expects() and not routing.screen_request(text) and (planned := self._plan(text)):
+                return planned
+            if asked := self._message_request(text, smart):
+                return asked
             local = self._local(text, smart)
             if local is not None:
+                self._keep(text, local, epoch)
                 return {"text": local, "route": "Windows"}
             if not routing.screen_request(text) and (steps := self._plain(text, smart)):
                 return self._do_plain(text, steps)
@@ -591,6 +774,18 @@ class Assistant:
         finally:
             self._chat_lock.release()
 
+    def _message_request(self, text, smart):
+        """Send a short message that was asked for in a plain form, without a model. A longer one goes to the planner, which puts its spelling right."""
+        request = teams.parse(text)
+        if not request or smart and len(request[1].split()) > 3:
+            return None
+        person, body, app = request
+        epoch = self._chat_epoch
+        done = self.send_message(app, person, body, text)
+        more = done if isinstance(done, dict) else {"text": done}
+        self._keep(text, more["text"], epoch)
+        return {"text": more["text"], "route": "Windows", "spoken": more.get("spoken") or more["text"]}
+
     def read_screen_text(self, image):
         return {"route": "Windows OCR", "text": "Text detected locally\n\n" + read_preview(image)}
 
@@ -690,18 +885,6 @@ class Assistant:
         )
         if action is not None:
             return action
-        started = time.monotonic()
-
-        def confirm_send(title, message):
-            nonlocal started
-            allowed = self._window.create_confirmation_dialog(title, message)
-            started = time.monotonic()  # Time the work, not the reading of the question.
-            return allowed
-        sent = teams.action(text, self._root(), confirm_send)
-        if sent is not None:
-            # The recipient and the message stay out of the activity log.
-            self._event("Teams message", f"{'Sent' if sent.startswith('Sent ') else 'Not confirmed as sent'} · {time.monotonic() - started:.2f}s")
-            return sent
         folder = re.fullmatch(r"create folder (.+)", text, re.I)
         if folder:
             path = safe_path(self._root(), folder[1])
@@ -740,7 +923,7 @@ class Assistant:
             return (
                 "Try “open Calculator”, “close Notepad”, “open downloads”, “set volume to 30%”, "
                 "“brightness up”, “switch to Chrome tab 2”, “search Google for weather”, “system status” or “list files”.\n"
-                "Teams: “open Teams, go to [full name] chat and send [message]”.\n"
+                "Messages: “send [message] to [full name] on Teams”, or on WhatsApp.\n"
                 "Workspace examples: “create folder Work”, “create note memo.txt: Friday”, "
                 "“move file memo.txt to Work/memo.txt”. Use Ask about screen for local OCR or OpenRouter."
             )
@@ -884,9 +1067,9 @@ class Assistant:
     def memories(self):
         with self._connect() as db:
             return [
-                {"id": i, "name": n, "body": b}
-                for i, n, b in db.execute(
-                    "SELECT id,name,body FROM memory ORDER BY id DESC"
+                {"id": i, "name": n, "body": b, "told": bool(t)}
+                for i, n, b, t in db.execute(
+                    "SELECT id,name,body,told FROM memory ORDER BY id DESC"
                 )
             ]
 
@@ -902,16 +1085,19 @@ class Assistant:
         )
         return True
 
-    def save_memory(self, ident, name, body):
+    def save_memory(self, ident, name, body, told=None):
+        """``told`` sends the note along with every request. None leaves that as it is."""
         if not name.strip() or not body.strip() or len(body) > 12000:
             raise ValueError("Enter a title and a memory under 12,000 characters.")
         with self._connect() as db:
             if ident is None:
-                db.execute("INSERT INTO memory(name,body) VALUES (?,?)", (name, body))
+                ident = db.execute("INSERT INTO memory(name,body) VALUES (?,?)", (name, body)).lastrowid
             else:
                 db.execute(
                     "UPDATE memory SET name=?, body=? WHERE id=?", (name, body, ident)
                 )
+            if told is not None:
+                db.execute("UPDATE memory SET told=? WHERE id=?", (int(bool(told)), ident))
         return True
 
     def forget_memory(self, ident):
@@ -930,10 +1116,53 @@ class Assistant:
 
     def _overlay_config(self, running):
         """The settings file of the engine that is running now."""
+        return json.loads((self._overlay_home(running) / "settings.json").read_text("utf-8"))
+
+    def _overlay_home(self, running):
         folder = Path(running.environ()["OPENSKYDIVE_HOME"]).resolve()
         if folder.parent != (self._data / "Overlay").resolve():
             raise ValueError("Not a Jarvis session.")
-        return json.loads((folder / "settings.json").read_text("utf-8"))
+        return folder
+
+    def moose(self):
+        return self._get("moose", True)
+
+    def set_moose(self, enabled):
+        self._set("moose", bool(enabled))
+        self.stop_wake()  # the page starts a listener with the new choice
+
+    def open_floating(self):
+        """Show the floating assistant's bar. "own" when its own cloud voice listens there, "" when it is not running."""
+        exe = engine_executable()
+        running = self._running_overlay(exe)
+        if not running:
+            return ""
+        try:
+            config = self._overlay_config(running)
+            floating.open_bar(exe, self._overlay_home(running))
+        except (psutil.Error, KeyError, OSError, TypeError, AttributeError, ValueError, floating.Away):
+            return ""
+        return "own" if config.get("voiceOn") and config.get("voiceSource") not in {None, "dictation"} else "open"
+
+    def ask_floating(self, words):
+        """Give spoken words to the floating assistant and wait for what Jarvis can say about them."""
+        running = self._running_overlay(engine_executable())
+        if not running:
+            return {"away": "The floating assistant is not running, so I answer here."}
+        text = words.strip()[:1000]
+        request = self._floating = {"text": text, "over": threading.Event(), "taken": threading.Event(), "left": 0, "said": []}
+        try:
+            floating.ask(running.pid, text)
+            # Only its Act mode asks Jarvis for a plan. Else, or for work inside an app, the assistant goes on by itself.
+            if not request["taken"].wait(15) or not request["over"].wait(120) or not request["said"]:
+                return {"text": "The floating assistant is working on it.", "spoken": "I am working on it."}
+            said = " ".join(request["said"])
+            return {"text": said, "spoken": said}
+        except floating.Away as error:
+            self._event("Floating assistant did not take the words", str(error))
+            return {"away": str(error)}
+        finally:
+            self._floating = None
 
     def hand_over(self, text):
         """Start a multi-step task in the running desktop engine, in the mode the person chose there."""
@@ -1116,14 +1345,11 @@ class Assistant:
             confirmAll=not same or config.get("confirmAll") is not False,
             confirmRisky=not same or config.get("confirmRisky") is not False,
             pauseOnInput=True,
-            keepListening=False,
-            micOn=False,
-            voiceOn=False,
-            voiceSource="dictation",
-            voiceApprovals=False,
             setupSeen=True,
             checkUpdates=False,
         )
+        if not same:  # else its own voice, chosen in its Settings, would be off again after each start
+            config.update(keepListening=False, micOn=False, voiceOn=False, voiceSource="dictation", voiceApprovals=False)
         bindings = config.setdefault("shortcuts", {})
         if bindings.get("toggle", "Alt+Space") in {"Alt+Space", "Ctrl+Shift+Space"}:
             bindings["toggle"] = "Ctrl+Alt+O"
@@ -1263,29 +1489,114 @@ try { $r.Recognize([TimeSpan]::FromSeconds(8)).Text } finally { $r.Dispose() }""
     def voice_cloud(self):
         return self._get("voice-cloud", False)
 
-    def voice_settings(self, cloud):
+    def voice_settings(self, cloud, engine="groq"):
+        """``cloud`` is off for recognition on this PC. ``engine`` is who hears the speech otherwise."""
+        if engine not in {"groq", "sarvam", "gemini"}:
+            raise ValueError("Choose Sarvam, Gemini or Groq.")
+        if cloud and engine == "gemini" and not gemini.key():
+            raise ValueError("Save your OpenRouter key in AI providers first.")
+        if cloud and engine == "sarvam" and not sarvam.key():
+            raise ValueError("Save your Sarvam API key first.")
+        self._sarvam_rests, self._sarvam_trouble = 0.0, ""
+        self._set("voice-engine", engine)
         self._set("voice-cloud", bool(cloud))
         self.stop_wake()
+
+    def _sarvam(self):
+        return bool(self.voice_cloud() and self._get("voice-engine", "groq") == "sarvam" and time.monotonic() >= self._sarvam_rests and sarvam.key())
+
+    def _gemini(self):
+        return bool(self.voice_cloud() and self._get("voice-engine", "groq") == "gemini" and time.monotonic() >= self._sarvam_rests and gemini.key())
+
+    def _sarvam_failed(self, error):
+        """Leave the chosen service alone for a while, so that not every turn waits for its refusal."""
+        self._sarvam_rests = time.monotonic() + (3600 if "credits" in str(error) else 20)
+        self._sarvam_trouble = str(error)
+        self._event("Speech service did not answer", str(error))
+
+    def speech_state(self):
+        engine = self._get("voice-engine", "groq") if self.voice_cloud() else "windows"
+        return {"engine": engine, "sarvamKey": bool(sarvam.key()), "geminiKey": bool(gemini.key()), "moose": self.moose(), "sarvamReads": self._get("sarvam-reads", True),
+                "trouble": self._sarvam_trouble if engine in {"sarvam", "gemini"} else ""}
+
+    def save_sarvam(self, key):
+        """Keep the key in Windows Credential Manager and hear speech with Sarvam from now on."""
+        sarvam.save(key)
+        self.voice_settings(True, "sarvam")
+        self._event("Sarvam key saved", "Speech goes to Sarvam")
+        return self.speech_state()
+
+    def forget_sarvam(self):
+        sarvam.forget()
+        if self._get("voice-engine", "groq") == "sarvam":
+            self.voice_settings(self.voice_cloud(), "groq")
+        return self.speech_state()
+
+    def open_sarvam(self):
+        quick.browse("https://indus.sarvam.ai/key-management")
+
+    def sarvam_reads(self, enabled):
+        self._set("sarvam-reads", bool(enabled))
+
+    def test_sarvam(self):
+        """Hear one spoken sentence from Sarvam and let Sarvam write it down again. It shows that the key and both directions work."""
+        import audioop
+        if not sarvam.key():
+            raise ValueError("Save your Sarvam API key first.")
+        started = time.monotonic()
+        samples, rate = sarvam.speech("வணக்கம், நான் Jarvis. Claude open பண்ணு.")
+        spoken = time.monotonic()
+        heard = sarvam.transcribe(audioop.ratecv(samples, 2, 1, rate, 16000, None)[0])
+        ended = time.monotonic()
+        self._sarvam_rests, self._sarvam_trouble = 0.0, ""
+        self._event("Sarvam test", f"voice {spoken - started:.1f}s · hearing {ended - spoken:.1f}s")
+        self._cancel_voice.clear()
+        sarvam.play(samples, rate, self._cancel_voice.is_set)
+        return f"It works. Sarvam read a sentence in {spoken - started:.1f} s and heard it in {ended - spoken:.1f} s as: {heard}"
+
+    def _hear(self, pcm):
+        """The words in a recording, from Sarvam or Gemini when chosen. Groq helps out while that one is busy, offline or out of credits."""
+        pcm = speech_turn.even(pcm)
+        chosen = sarvam if self._sarvam() else gemini if self._gemini() else None
+        if chosen:
+            try:
+                return chosen.transcribe(pcm)
+            except providers.Unavailable as error:
+                self._sarvam_failed(error)
+                if not providers.get_key("groq", providers.endpoint("groq")):
+                    raise
+        return speech_turn.transcribe(pcm)
+
+    def _listen(self, cancelled, since=None):
+        """One spoken turn as text. None is silence. An empty answer means a voice was heard but no words, so Jarvis can ask again."""
+        def level(value):
+            self._voice_level = value
+        ahead = speech_turn.Ahead(self._hear)
+        pause = speech_turn.SHORT_PAUSE if self._asked else speech_turn.PAUSE
+        try:
+            pcm = speech_turn.record(cancelled, level, early=ahead, pause=pause, since=since)
+        except Exception:
+            raise ValueError("Microphone unavailable. Check your Windows default input device.") from None
+        if not pcm or cancelled():
+            return None
+        ended = time.monotonic()
+        words = ahead.words(pcm)
+        # Times only. The words stay out of the activity log.
+        self._event("Speech written down", f"{len(pcm) / 32000:.1f}s of sound · {time.monotonic() - ended:.1f}s wait after it")
+        return skills.tidy(speech_turn.finish(words, cancelled, level, self._hear))
 
     def voice_meter(self):
         return self._voice_level
 
     def talk(self):
         """One spoken turn from the Talk button, without the wake phrase."""
-        if not (self.voice_cloud() and providers.get_key("groq", providers.endpoint("groq"))):
+        if not (self.voice_cloud() and (self._sarvam() or self._gemini() or providers.get_key("groq", providers.endpoint("groq")))):
             return self.dictate()
         self._cancel_voice.clear()
 
         def cancelled():
             return self._cancel_voice.is_set() or self._hotkey_stop.is_set()
-        try:
-            pcm = speech_turn.record(cancelled, lambda value: setattr(self, "_voice_level", value))
-        except Exception:
-            raise ValueError("Microphone unavailable. Check your Windows default input device.") from None
-        # None is silence. An empty answer means a voice was heard but no words, so Jarvis can ask again.
-        if not pcm or cancelled():
-            return None
-        return skills.tidy(speech_turn.finish(speech_turn.transcribe(pcm), cancelled, lambda value: setattr(self, "_voice_level", value)))
+        return self._listen(cancelled)
 
     def capture_question(self):
         proc = self._wake
@@ -1293,13 +1604,7 @@ try { $r.Recognize([TimeSpan]::FromSeconds(8)).Text } finally { $r.Dispose() }""
             return None
         def cancelled():
             return self._wake is not proc or self._hotkey_stop.is_set()
-        try:
-            pcm = speech_turn.record(cancelled, lambda value: setattr(self, "_voice_level", value))
-        except Exception:
-            raise ValueError("Microphone unavailable. Check your Windows default input device.") from None
-        if not pcm or cancelled():
-            return None
-        words = skills.tidy(speech_turn.finish(speech_turn.transcribe(pcm), cancelled, lambda value: setattr(self, "_voice_level", value)))
+        words = self._listen(cancelled, getattr(proc, "since", None))
         return None if cancelled() else words
 
     def ask_voice(self, words):
@@ -1328,6 +1633,8 @@ try { $r.Recognize([TimeSpan]::FromSeconds(8)).Text } finally { $r.Dispose() }""
         """Say a reply. ``shown`` is the text on the screen, which a Tamil voice reads when it is in Tamil."""
         import pythoncom
         import win32com.client
+        if self._sarvam() and self._get("sarvam-reads", True) and self._read_with_sarvam(shown if re.search("[\u0900-\u0d7f]", shown) else text):
+            return
         tamil = None
         if voices.has_tamil(shown) or voices.has_tamil(text):
             pythoncom.CoInitialize()
@@ -1352,12 +1659,34 @@ try { $r.Recognize([TimeSpan]::FromSeconds(8)).Text } finally { $r.Dispose() }""
         finally:
             pythoncom.CoUninitialize()
 
+    def _read_with_sarvam(self, text):
+        """Read a reply with Sarvam's voice. False when it did not work, so the Windows voice takes over."""
+        text = re.sub(r"https?://\S+|[`*#_]", "", text)[:900].strip()
+        if not text:
+            return True
+        self.stop_speech()
+        self._cancel_voice.clear()
+
+        def stopped():
+            return self._cancel_voice.is_set() or self._hotkey_stop.is_set()
+        try:
+            samples, rate = sarvam.speech(text)
+            if not stopped():
+                sarvam.play(samples, rate, stopped)
+        except providers.Unavailable as error:
+            self._sarvam_failed(error)
+            return False
+        except Exception as error:  # also a missing speaker
+            self._event("Sarvam voice not used", str(error)[:120] if isinstance(error, ValueError) else type(error).__name__)
+            return False
+        return True
+
     def voice_event(self, resume=False):
         with self._lock:
             if not self.hands_free_enabled() or self._hotkey_stop.is_set():
                 return "STOP"
             if self._wake is None:
-                self._wake = handsfree.start(self.voice_cloud())
+                self._wake = handsfree.start(self.voice_cloud(), self.moose())
             proc = self._wake
         if resume:
             if self._speech:
@@ -1458,7 +1787,7 @@ try {
         return True
 
     def speak(self, text, shown=""):
-        if (voices.has_tamil(shown) or voices.has_tamil(text)) and self.tamil_voice():
+        if (self._sarvam() and self._get("sarvam-reads", True)) or (voices.has_tamil(shown) or voices.has_tamil(text)) and self.tamil_voice():
             threading.Thread(target=self.voice_reply, args=(text, shown or text), name="read-aloud", daemon=True).start()
             return True
         self.stop_speech()
@@ -1537,6 +1866,8 @@ def main():
     api._window.events.closed += api.stop_wake
     api._window.events.closed += api._hotkey_stop.set
     skills.warm_apps()
+    # Loading the voice check takes over a second, which the first spoken turn would wait for.
+    threading.Thread(target=speech_turn.has_voice, args=(bytes(1024),), name="voice-check", daemon=True).start()
     threading.Thread(target=api.watch_reopen, args=(reopened,), name="reopen", daemon=True).start()
     threading.Thread(target=api.mind_microphone, name="microphone", daemon=True).start()
     door = None

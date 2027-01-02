@@ -141,8 +141,8 @@ READINGS = {"battery": "battery", "memory": "memory", "disk": "disk space", "cpu
 
 
 def _one(text):
-    if (song := _SONG.fullmatch(text)) and len(song["title"]) <= 80 and not _NO_TITLE.search(song["title"]):
-        return _step("play_youtube", song["title"] + " song")
+    if (song := _SONG.fullmatch(text)) and len(song["title"]) <= 80 and not _NO_TITLE.search(song["title"]) and not (_read(song["title"]) and not song["song"]):
+        return _step("play_youtube", song["title"] + (" song" if song["song"] else ""))
     read = _read(text)
     if not read:
         return None
@@ -205,10 +205,10 @@ _SLOW = re.compile(
     r"|which (?:app|program)s? (?:is|are) using (?:the )?most (?:memory|ram|cpu|processor)"
     r"|(?:(?:en|என்) )?(?:system|pc|computer|laptop|சிஸ்டம்|கம்ப்யூட்டர்|லேப்டாப்) (?:en|yen|ஏன்) (?:(?:ivlo|ivvalavu|இவ்வளவு|இவ்ளோ) )?(?:slow|slow ah|slowa|hang|ஸ்லோவா|ஸ்லோ|மெதுவா|ஹேங்) "
     r"(?:irukk?u|aaguthu|aagudhu|இருக்கு|ஆகுது|ஆகுறது)", re.I)
-# "YouTube-ல பேசாமலே song play பண்ணு". A model takes such a title for a word of the sentence and asks which song.
+# "YouTube-ல பேசாமலே song play பண்ணு", also with "YouTube open பண்ணி" in front. A model takes such a title for a word of the sentence and asks which song.
 _SONG = re.compile(
-    r"(?:youtube|யூடியூப்)(?:[- ]?(?:ல|ல்|இல்|la|le|il))? (?P<title>.+?) (?:song|paattu|pattu|பாட்டு|பாட்டை|பாடல்|சாங்)(?: ah)? "
-    r"(?:(?:play|ப்ளே|பிளே) (?:pannu|pannunga|செய்|பண்ணு|பண்ணுங்க)|podu|podunga|போடு|போடுங்க|play)", re.I)
+    r"(?:youtube|யூடியூப்)(?:[- ]?(?:ல|ல்|இல்|ஐ|la|le|il))?(?: (?:open|ஓப்பன்|ஓபன்) (?:பண்ணி(?:ட்டு)?|panni(?:ttu)?|செய்து))?,? (?P<title>.+?)(?:-?ஐ)?(?P<song> (?:song|paattu|pattu|பாட்டு|பாட்டை|பாடல்|சாங்க?)(?:-ஐ)?(?: ah)?)? "
+    r"(?:(?:play|ப்ளே|பிளே) (?:pannu|pannunga|செய்|பண்ணு|பண்ணுங்க)|podu|podunga|போடு|போடுங்க|போடச் சொன்ன\S*|போட சொன்ன\S*|play)", re.I)
 _NO_TITLE = re.compile(r"(?:^|\s)(?:a|an|the|some|any|one|next|previous|good|new|nalla|oru|adutha|ஒரு|நல்ல|அடுத்த|ஏதாவது|ஒன்னு|வேற|புது)(?:\s|$)", re.I)
 _JARVIS = re.compile(
     r"(?:how are you (?:performing|doing today)|(?:show |check |tell me )?(?:your|jarvis(?:'s)?) (?:performance|status|speed|report)|"

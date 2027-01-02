@@ -180,3 +180,32 @@ Measured with 242 clips made with five Windows voices, two of them Indian, at se
 - The same turbo model on this PC's processor needed 38 s for one sentence, so there is no offline fallback for Tamil.
 - Planner, nine new requests and one older, one run each: gpt-oss-20b 9 of 10, qwen3.8-27b 6 of 6, gpt-oss-120b 3 of 5 before its free limit ended. One miss had the uncorrected name, one opened Claude twice, which the code now prevents.
 - Not run: a person's voice, and a real prompt handed to Claude, ChatGPT, Copilot or Perplexity.
+
+## Sarvam AI for speech
+
+- Written from Sarvam's documentation of 2 January 2027 (saaras:v4 in codemix mode, bulbul:v4-flash and bulbul:v3). The unit tests use made-up answers.
+- With a real key Sarvam answered every request with HTTP 402, no credits. So its accuracy in Tamil and Tanglish and its speed are not measured. **Test Sarvam** in Voice checks the key, the voice and the recognition.
+- While writing this, one faulty test reached Groq with an empty clip, which Groq refused. All speech services are now blocked in the tests.
+- A conversation on 2 January ran on Groq for that reason. It showed "Thank you for watching" and "Amara.org" for sounds without words, a Google search for youtube.com, and Mute for the song title பேசாமலே. The voice check found a voice in all 30 speech clips, also at a tenth of the level, and in none of 28 clips of noise, hum and taps. In heavy noise at least two of the 30 speech clips fell below its limit. Speech from a video or a television still counts as a voice.
+
+## Messages, context and memory
+
+- WhatsApp 2.2649.103.0 was examined on 2 January 2027: reading its page takes 0.02 to 0.1 s, a search result appears in 0.07 s, and a chat opened in 1.3 s. A draft was typed in the owner's own chat and removed. Nothing was sent.
+- Seven made-up requests went to the planner once each, with no step carried out: 7 of 7 right. They include “Hi!” as the answer to Jarvis's own question, and “him again” for the last recipient. Groq's limit per minute moved some of them to the second and third model.
+- Unit tests use stand-in windows: a wrong chat, a similar name, several matches, a draft, and another app in front all end without Send.
+- The owner then sent the first real Teams message by voice. The sending took 2.0 s. Two spoken questions before it, one to confirm and one about the name, took most of the two minutes.
+- After that the chat is found first and one short question is left. A turn is written down from half a second into its closing pause, and the voice check, 1.2 s on its first use, loads at the start.
+- Not run: a real WhatsApp message, and the spoken turn after these changes.
+
+## Hearing a turn whole, and Hey Moose (2 January 2027)
+
+Computer voices only. No real voice and no speech service took part.
+
+| Check | Before | After |
+| --- | --- | --- |
+| Microphone gives sound after a turn starts | 0.2 to 1.9 s (4 starts) | already open |
+| Sentence kept whole, loud and soft voice, in a quiet room, with a fan, with music, with a far voice | the turn did not end within 6 s beside a fan or music | 228 of 240 on the samples used to tune it. It ends 0.5 to 1.7 s after the last word, and about 4 s when a far voice goes on beside a soft one |
+| “Hey Moose” or “Hello Moose”, voices left out of training | none | 166 of 180 |
+| Other short calls that pass the small model, before Windows speech checks them | none | 32 of 840 |
+
+“Hey moon” still passes for “Hey Moose”. “Hey Dog” was tried first: Windows speech heard 3 of 50. Not checked: how well Gemini writes down speech, a real voice, and the whole Hey Moose conversation in the installed app.

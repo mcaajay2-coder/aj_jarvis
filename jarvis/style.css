@@ -101,6 +101,8 @@ label.row { display: flex; }
 .steps li + li { border-top: 1px solid var(--edge); }
 .steps li::before { content: "✓"; color: var(--good); font-weight: 700; }
 .steps li.no::before { content: "✕"; color: var(--bad); }
+.steps li.asks::before { content: "?"; color: var(--muted); }
+.heard { display: block; margin-top: 4px; }
 .steps li span { flex: 1; min-width: 0; }
 .steps small { font-variant-numeric: tabular-nums; white-space: nowrap; }
 

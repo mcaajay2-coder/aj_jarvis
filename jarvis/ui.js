@@ -315,7 +315,7 @@ async function talkNow() {
 }
 const IDEAS = [
   ["Play a song", "Play பேசாமலே song on YouTube"], ["Dark mode", "Switch Windows to dark mode"],
-  ["Open Teams", "open Teams"], ["Message someone", null, "Open Teams, go to [full name] chat and send [message]"],
+  ["Open Teams", "open Teams"], ["Message someone", null, "Tell [full name] on Teams that [message]"],
   ["Search the web", null, "Search Google for "], ["Display settings", "Open display settings"],
   ["Latest news", "What is the latest news in India?"], ["PC status", "system status"],
 ];
@@ -352,7 +352,7 @@ function home() {
   if (state.brain && !state.voiceCloud) {
     by("offer").hidden = false;
     by("offer").append(
-      make("span", "Voice understands basic English only. For Tamil and natural speech, use Groq Whisper: what you say after “Hey Jarvis” or Talk is sent to Groq."),
+      make("span", "Voice understands basic English only. For Tamil and natural speech, use Groq Whisper: what you say after “Hey Jarvis” or Talk is sent to Groq. Or add a Sarvam key in Voice."),
       act("Turn on Tamil + English", async () => {
         session++;
         await api.voice_settings(true);
@@ -412,6 +412,9 @@ function home() {
     }
   };
 }
+function plain(text) {
+  return text.toLowerCase().replace(/[\s.,!?]+/g, " ").trim();
+}
 function drawMsg(m) {
   const item = make("div", "", m.user ? "msg human" : m.error ? "msg failed" : "msg");
   // An answer from the web is the message itself. Only real actions are listed with a tick.
@@ -420,6 +423,7 @@ function drawMsg(m) {
   const said = facts.length ? [acts.length ? m.reply : "", ...facts.map((step) => step.text)].filter(Boolean).join("\n")
     : acts.length ? m.reply : m.text;
   if (said) item.append(make("div", said, "said"));
+  if (m.heard) item.append(make("small", "Heard: " + m.heard, "heard"));
   const sources = facts.flatMap((step) => step.sources || []);
   if (sources.length) {
     const row = make("div", "", "sources");
@@ -433,7 +437,7 @@ function drawMsg(m) {
   if (acts.length) {
     const list = make("ol", "", "steps");
     for (const step of acts) {
-      const row = make("li", "", step.ok ? "ok" : "no");
+      const row = make("li", "", step.ok ? "ok" : step.asks ? "asks" : "no");
       row.append(make("span", step.text), make("small", step.ms >= 1000 ? (step.ms / 1000).toFixed(1) + " s" : step.ms + " ms"));
       list.append(row);
     }
@@ -516,10 +520,8 @@ async function send(raw, spoken = false) {
   // A spoken request leaves what the person typed or attached where it is.
   const thread = messages,
     ref = spoken ? null : attachment;
-  thread.push({
-    user: true,
-    text: text + (ref ? "\nAttached: " + ref.name : ""),
-  });
+  const asked = {user: true, text: text + (ref ? "\nAttached: " + ref.name : "")};
+  thread.push(asked);
   if (!spoken) {
     draft = "";
     attachment = null;
@@ -544,6 +546,11 @@ async function send(raw, spoken = false) {
       reply = preview.local
         ? await api.read_screen_text(preview.image)
         : await api.ask(text, "", preview.image);
+    }
+    // Show what was meant. What the speech service wrote stays below it.
+    if (spoken && reply.understood && plain(reply.understood) !== plain(text)) {
+      asked.heard = text;
+      asked.text = reply.understood;
     }
     if (reply.archiveWarning) notify("This chat could not be saved locally.");
     thread.push({
@@ -902,18 +909,21 @@ async function knowledge() {
 async function memory() {
   layout(
     "Personal memory",
-    "Keep preferences and project notes locally. Choose individual notes to use in chat.",
-    '<button id="add" class="primary">Add memory</button> <button id="export">Export JSON</button><div id="memories"></div>',
+    "Notes stay on this PC until you attach one to a chat. What you ask Jarvis to remember goes along with every request to Groq.",
+    '<div class="box"><h2>Messages</h2><label class="row"><input type="checkbox" id="direct">Send Teams and WhatsApp messages without asking first</label>' +
+      '<p class="note">Jarvis sends at once when you ask for it and the chat has the name you said. When only a similar name fits, it asks “Did you mean…?” and remembers your answer below. When this is off, it asks before every message.</p><div id="people"></div></div>' +
+      '<button id="add" class="primary">Add memory</button> <button id="export">Export JSON</button><div id="memories"></div>',
   );
   function edit(r = { id: null, name: "", body: "" }) {
     modal(
       "Memory",
-      '<label>Title<input id="title"></label><label>Note<textarea id="memo" rows="6"></textarea></label><button id="store" class="primary">Save memory</button>',
+      '<label>Title<input id="title"></label><label>Note<textarea id="memo" rows="6"></textarea></label><label class="row"><input type="checkbox" id="told">Use in every chat</label><button id="store" class="primary">Save memory</button>',
     );
     by("title").value = r.name;
     by("memo").value = r.body;
+    by("told").checked = Boolean(r.told);
     bind("store", async () => {
-      await api.save_memory(r.id, by("title").value, by("memo").value);
+      await api.save_memory(r.id, by("title").value, by("memo").value, by("told").checked);
       closeModal();
       await memory();
     });
@@ -922,12 +932,23 @@ async function memory() {
     if (await api.export_memory()) notify("Memory exported.");
   });
   bind("add", () => edit());
+  const messaging = await api.message_settings();
+  by("direct").checked = messaging.direct;
+  by("direct").onchange = () => run(by("direct"), () => api.send_directly(by("direct").checked));
+  for (const person of messaging.people) {
+    const row = make("div", "", "row");
+    row.append(make("span", `“${person.heard}” is ${person.name} on ${person.app}`), act("Forget", async () => {
+      await api.forget_person(person.app, person.heard);
+      row.remove();
+    }, "quiet"));
+    by("people").append(row);
+  }
   const target = by("memories"),
     rows = await api.memories();
   target.replaceChildren(
     ...rows.map((r) =>
       passage(
-        r,
+        r.told ? {...r, name: r.name + " · in every chat"} : r,
         () => edit(r),
         () => api.forget_memory(r.id),
       ),
@@ -974,7 +995,7 @@ async function listenLoop() {
   let resume = false;
   try {
     voiceCloud = await api.voice_cloud();
-    let unclear = 0;
+    let unclear = 0, float = false;
     voiceStatus("Mic starting");
     paintVoice();
     while (runningVoice) {
@@ -993,8 +1014,19 @@ async function listenLoop() {
         if (by("wakeNear")) by("wakeNear").textContent = `I heard something like “Hey Jarvis”, but only ${event.slice(5)}% sure. Say it a little slower or closer.`;
         continue;
       }
+      if (event === "FLOAT") {
+        // The floating assistant answers in its own bar. This window stays away.
+        unclear = 0;
+        float = await api.open_floating();
+        if (!float) {
+          notify("The floating assistant is not running, so I answer here.");
+          if (!by("dialog").open) await window.revealJarvis();
+        }
+        continue;
+      }
       if (event === "WAKE") {
         unclear = 0;
+        float = "";
         if (by("wakeNear")) by("wakeNear").textContent = "I heard you.";
         if (talking) continue;
         setPhase("wake");
@@ -1003,14 +1035,14 @@ async function listenLoop() {
       }
       if (event === "LISTEN") {if (!talking) setPhase("listen"); continue}
       resume = "sleep";
-      if (talking) continue;
+      if (talking || float === "own") continue;
       try {
         // Voice works from any page. Only an open dialog or a running reply holds it.
         if (by("dialog").open || pending) {
           notify("Finish the open question first, then say Hey Jarvis.");
           continue;
         }
-        if (section !== "Assistant") await show("Assistant");
+        if (!float && section !== "Assistant") await show("Assistant");
         if (event === "RECORD") {
           setPhase("listen");
           const words = await api.capture_question();
@@ -1027,7 +1059,22 @@ async function listenLoop() {
         unclear = 0;
         const words = event.slice(5).trim();
         if (!words || STOP_WORDS.test(words)) continue;
-        const goOn = await answerAloud(words, turn);
+        let goOn = false;
+        if (float) {
+          setPhase("acting");
+          const answer = await api.ask_floating(words);
+          if (answer.away) notify(answer.away);
+          else {
+            setPhase("speaking");
+            await api.voice_reply(answer.spoken, answer.text);
+            goOn = turn === session;
+          }
+          if (answer.away && turn === session) {
+            float = "";
+            if (!by("dialog").open) await window.revealJarvis();
+          }
+        }
+        if (!float) goOn = await answerAloud(words, turn);
         if (turn !== session || !runningVoice) {resume = false; continue}
         if (goOn) {
           resume = "again";
@@ -1059,19 +1106,68 @@ async function voicePage() {
     `<div class="box form"><h2>Hey Jarvis</h2>
     <p>Say “Hey Jarvis” or “Hello Jarvis”, wait for “Yes?”, then ask a question. Speak again after my reply. I pause after 10 seconds of silence or when you say “Stop listening”. Try “Play a song on YouTube” or “Switch to dark mode”. Anyone nearby can trigger voice commands.</p>
     <p>Windows listens locally. Recognized questions can go to your selected AI provider. Jarvis speaks replies aloud. Jarvis then stays out of sight: the window opens when you call and goes away after a minute without a word. Closing it does the same. Quit Jarvis ends it.</p>
-    <label class="row"><input type="checkbox" id="cloudSpeech">Tamil &amp; English · Groq Whisper</label>
-    <p>When enabled, speech after the wake phrase and follow-up audio go to Groq. Wake detection stays local. Turn this off for local English recognition.</p>
     <strong id="wakeStatus"></strong><p id="wakeNear" class="note" role="status">To test it, say “Hey Jarvis” now. I show here when I hear something like it.</p>
     <div class="row"><button id="enableVoice" class="primary">Enable at sign-in</button><button id="stopWake">Disable &amp; stop</button><button id="quitApp">Quit Jarvis</button></div></div>
+    <div class="box form"><h2>Hey Moose</h2><p>Say “Hey Moose” for the floating assistant. Its bar opens, and your words run there as if you had typed them. Answers and searches are also read aloud. If its own cloud voice is on, that one listens. Call it on its own, and wait for “Yes?”.</p>
+    <label class="row"><input type="checkbox" id="moose">Listen for Hey Moose</label></div>
+    <div class="box form"><h2>Languages</h2>
+    <label>Who understands what you say<select id="engine"><option value="sarvam">Sarvam AI · Tamil, Tanglish, English, Hindi and more</option><option value="gemini">Google Gemini · through your OpenRouter key</option><option value="groq">Groq Whisper · Tamil and English</option><option value="windows">This PC only · English</option></select></label>
+    <p id="engineNote" class="note"></p>
+    <label>Sarvam API key<input id="sarvamKey" type="password" autocomplete="new-password" spellcheck="false"></label>
+    <div class="row"><button id="saveSarvam" class="primary">Save key and use Sarvam</button><button id="testSarvam">Test Sarvam</button><button id="openSarvam" class="quiet">Get a key</button><button id="forgetSarvam" class="quiet">Forget key</button></div>
+    <label class="row"><input type="checkbox" id="sarvamReads">Read replies with the Sarvam voice, in Tamil too</label>
+    <p id="sarvamResult" class="status" role="status"></p></div>
     <div class="box form"><h2>Voice output</h2><p id="tamilVoice" role="status">Checking the Tamil voice…</p><div class="row"><button id="sample">Test voice</button><button id="getTamil" hidden>Add Tamil voice</button><button id="mute">Stop voice</button></div></div>`);
-  const control = by("cloudSpeech");
-  control.checked = await api.voice_cloud();
+  const control = by("engine");
+  const ENGINE_NOTES = {
+    sarvam: "What you say after “Hey Jarvis” or Talk goes to Sarvam AI. If Sarvam does not answer, it goes to Groq. Sarvam charges your Sarvam credits by the second. “Hey Jarvis” itself is heard on this PC.",
+    gemini: "What you say after “Hey Jarvis” or Talk goes through OpenRouter to Google Gemini, and OpenRouter charges your credits for it. If it does not answer, your speech goes to Groq.",
+    groq: "What you say after “Hey Jarvis” or Talk goes to Groq. The free plan takes about 100 turns a day for each of two models.",
+    windows: "Nothing you say leaves this PC. Only basic English is understood.",
+  };
+  const showEngine = (now) => {
+    if (!control.isConnected) return;
+    control.value = now.engine;
+    control.options[0].disabled = !now.sarvamKey;
+    control.options[1].disabled = !now.geminiKey;
+    by("engineNote").textContent = now.trouble ? now.trouble + " Groq and the Windows voice are used until it works. Choose Test Sarvam to try again." : ENGINE_NOTES[now.engine];
+    by("sarvamKey").value = "";
+    by("sarvamKey").placeholder = now.sarvamKey ? "A key is saved. Enter a new one to replace it" : "Paste your key from the Sarvam dashboard";
+    by("testSarvam").hidden = by("forgetSarvam").hidden = !now.sarvamKey;
+    by("moose").checked = now.moose;
+    by("sarvamReads").checked = now.sarvamReads;
+    by("sarvamReads").disabled = now.engine !== "sarvam";
+  };
+  const listenAgain = async () => {
+    session++;
+    voiceCloud = await api.voice_cloud();
+    if (await api.hands_free_enabled()) listenLoop();
+  };
+  showEngine(await api.speech_state());
   if (!control.isConnected) return;
   control.onchange = () => run(control, async () => {
-    session++;
-    await api.voice_settings(control.checked);
-    if (await api.hands_free_enabled()) listenLoop();
+    await api.voice_settings(control.value !== "windows", control.value === "windows" ? "groq" : control.value);
+    showEngine(await api.speech_state());
+    await listenAgain();
   });
+  bind("saveSarvam", async () => {
+    showEngine(await api.save_sarvam(by("sarvamKey").value));
+    by("sarvamResult").textContent = "Key saved. Choose Test Sarvam to hear it.";
+    await listenAgain();
+  });
+  bind("testSarvam", async () => {
+    by("sarvamResult").textContent = "Asking Sarvam…";
+    try { by("sarvamResult").textContent = await api.test_sarvam(); }
+    catch (err) { if (control.isConnected) by("sarvamResult").textContent = err.message || String(err); }
+  });
+  bind("openSarvam", () => api.open_sarvam());
+  bind("forgetSarvam", async () => {
+    showEngine(await api.forget_sarvam());
+    by("sarvamResult").textContent = "The Sarvam key was removed from this PC.";
+    await listenAgain();
+  });
+  by("moose").onchange = () => run(null, async () => {await api.set_moose(by("moose").checked); await listenAgain()});
+  by("sarvamReads").onchange = () => run(null, async () => {await api.sarvam_reads(by("sarvamReads").checked); await checkTamil()});
   by("wakeStatus").textContent = wakeStatus;
   bind("enableVoice", async () => {await api.set_hands_free(true); listenLoop()});
   bind("stopWake", async () => {session++; await api.set_hands_free(false); await api.stop_speech(); voiceStatus("Off")});
@@ -1081,6 +1177,13 @@ async function voicePage() {
     tamil = await api.tamil_voice();
     if (!control.isConnected) return;
     by("getTamil").hidden = tamil;
+    const reads = await api.speech_state();
+    if (!control.isConnected) return;
+    if (reads.engine === "sarvam" && reads.sarvamReads) {
+      by("getTamil").hidden = true;
+      by("tamilVoice").textContent = "Replies are read by the Sarvam voice. If Sarvam does not answer, Windows reads them.";
+      return;
+    }
     by("tamilVoice").textContent = tamil
       ? "Tamil answers are read by the Windows Tamil voice."
       : "Windows has no Tamil voice yet, so Jarvis shows Tamil answers and says them in English. Choose Add Tamil voice, then Add a language → தமிழ் (Tamil, India), keep Text-to-speech on, and install. It is free.";

@@ -11,70 +11,238 @@ import urllib.request
 import urllib.error
 import wave
 from collections import deque
+from concurrent.futures import Future
+from contextlib import contextmanager
 
 from jarvis import hearing, providers
 
 
-def pcm_turn(frames, cancelled, level, patience=250):
-    # 40 ms frames. Keep 320 ms before speech and stop on a natural pause.
-    lead = deque(maxlen=8)
-    recent, noise, streak, quiet, out = deque(maxlen=50), 0, 0, 0, []
+PAUSE = 25  # frames of 40 ms: a second of silence ends a turn
+SHORT_PAUSE = 15  # after a question that takes yes or no
+
+
+STAY, FAR, LEAD = 0.2, 0.25, 18  # the turn goes on above this certainty and this part of the usual loudness; frames kept before it
+
+
+def pcm_turn(frames, voice, cancelled, level, patience=250, early=None, pause=PAUSE):
+    """One turn from frames of 40 ms. ``voice`` says how sure it is, 0 to 1, that a person speaks in a frame. Loudness alone took music or a
+    fan for speech and cut a quiet voice. ``early`` gets the sound halfway into a pause."""
+    lead = deque(maxlen=LEAD)
+    streak, quiet, out, loud = 0, 0, [], deque(maxlen=75)
     for index, frame in enumerate(frames):
         if cancelled():
             return b""
-        rms = audioop.rms(frame, 2)
+        rms, sure = audioop.rms(frame, 2), voice(frame)
         level(min(1.0, rms / 3200))
         if not out:
             lead.append(frame)
-            # The room's level is the quiet fifth of the last two seconds. The first frames alone can hold the
-            # end of Jarvis's own "Yes?", which made the threshold too high for a normal voice.
-            recent.append(rms)
-            noise = min(240, sorted(recent)[len(recent) // 5])
-            streak = streak + 1 if rms >= max(95, noise * 2.2) else 0
+            streak = streak + 1 if sure >= 0.5 else 0
+            if streak:
+                loud.append(rms)
             if streak >= 3:
                 out.extend(lead)
             elif index >= patience - 1:
                 return b""
         else:
             out.append(frame)
-            quiet = quiet + 1 if rms < max(70, noise * 1.9) else 0
-            if quiet >= 25 or len(out) >= 500:
+            # Someone far behind the person, or a television, does not keep the turn open.
+            speaks = sure >= STAY and rms >= FAR * sorted(loud)[len(loud) // 2]
+            if speaks and sure >= 0.5:
+                loud.append(rms)
+            quiet = 0 if speaks else quiet + 1
+            if early and quiet == pause // 2:
+                early(b"".join(out))
+            if quiet >= pause or len(out) >= 500:
                 break
     return b"".join(out)
 
 
-_open, _open_lock = [0], threading.Lock()
+class _Stream:
+    """The Windows default microphone, open once for all who listen. The last seconds are kept, so a turn can begin in the past."""
+
+    def __init__(self, sd):
+        self.lock, self.listeners, self.users, self.last = threading.Lock(), [], 0, deque(maxlen=200)  # 4 seconds
+        self._stream = sd.RawInputStream(samplerate=16000, channels=1, dtype="int16", blocksize=320, callback=self._take)
+        self._stream.start()
+
+    def _take(self, data, *_):
+        piece = time.monotonic(), bytes(data)
+        with self.lock:
+            self.last.append(piece)
+            for sound in self.listeners:
+                sound.put(piece[1])
+
+    def close(self):
+        self._stream.close()
 
 
-def microphone(block):
-    """Blocks of sound from the Windows default microphone, without end. Raises OSError when it stops giving any."""
+_now, _now_lock = [None], threading.Lock()  # the open _Stream
+
+
+def _enter():
     import sounddevice as sd
-    sound = queue.Queue()
-    with _open_lock:
-        if not _open[0]:
+    with _now_lock:
+        if _now[0] is None:
             # PortAudio keeps the list of devices from its start, without a headset that came later.
             sd._terminate()
             sd._initialize()
-        _open[0] += 1
+            _now[0] = _Stream(sd)
+        _now[0].users += 1
+        return _now[0]
+
+
+def _leave(stream, broken=False):
+    with _now_lock:
+        stream.users -= 1
+        if (broken or not stream.users) and _now[0] is stream:
+            _now[0] = None
+            stream.close()
+
+
+@contextmanager
+def microphone_open():
+    """Keeps the microphone open between two listeners. Opening it took 0.2 to 1.9 seconds here, and the first words were lost in that time."""
+    stream = _enter()
     try:
-        with sd.RawInputStream(samplerate=16000, channels=1, dtype="int16", blocksize=block, callback=lambda data, *_: sound.put(bytes(data))):
-            while True:
-                try:
-                    yield sound.get(timeout=3)
-                except queue.Empty:
-                    raise OSError("The microphone stopped.") from None
+        yield
     finally:
-        with _open_lock:
-            _open[0] -= 1
+        _leave(stream)
 
 
-def record(cancelled, level, patience=250):
-    frames = microphone(640)
+class microphone:
+    """Blocks of sound from the microphone, without end. ``since`` is the moment to begin at, at most 4 seconds ago. Raises OSError when it stops giving any."""
+
+    def __init__(self, block, since=None):
+        self._size, self._left, self._sound, self._broken = block * 2, b"", queue.Queue(), False
+        self._stream = _enter()
+        with self._stream.lock:
+            for at, data in self._stream.last if since else ():
+                if at >= since:
+                    self._sound.put(data)
+            self._stream.listeners.append(self._sound)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        while len(self._left) < self._size:
+            try:
+                self._left += self._sound.get(timeout=3)
+            except queue.Empty:
+                self._broken = True
+                raise OSError("The microphone stopped.") from None
+        block, self._left = self._left[:self._size], self._left[self._size:]
+        return block
+
+    def close(self):
+        stream, self._stream = self._stream, None
+        if stream:
+            with stream.lock:
+                stream.listeners.remove(self._sound)
+            _leave(stream, self._broken)
+
+
+_detector, _detector_lock = [], threading.Lock()
+
+
+class Voice:
+    """How sure the Silero model is that a person speaks, for one sound that comes in pieces. It runs on this PC."""
+
+    def __init__(self):
+        import numpy
+        with _detector_lock:
+            if not _detector:
+                import onnxruntime
+                from jarvis.handsfree import MODELS as FOLDER
+                options = onnxruntime.SessionOptions()
+                options.intra_op_num_threads = options.inter_op_num_threads = 1
+                _detector.append(onnxruntime.InferenceSession(str(FOLDER / "silero_vad.onnx"), options, providers=["CPUExecutionProvider"]))
+        self._np, self._rate, self._left, self._sure = numpy, numpy.array(16000, numpy.int64), b"", 0.0
+        self._one = self._two = numpy.zeros((2, 1, 64), numpy.float32)
+
+    def each(self, sound):
+        """The scores of the 32 ms pieces that this sound completes."""
+        np, self._left = self._np, self._left + sound
+        while len(self._left) >= 1024:
+            piece = np.frombuffer(self._left[:1024], np.int16).astype(np.float32)[None] / 32768
+            self._left = self._left[1024:]
+            sure, self._one, self._two = _detector[0].run(None, {"input": piece, "sr": self._rate, "h": self._one, "c": self._two})
+            self._sure = float(sure[0, 0])
+            yield self._sure
+
+    def __call__(self, sound):
+        return max(self.each(sound), default=self._sure)
+
+
+def has_voice(pcm):
+    """Whether a person speaks in the recording. Whisper writes "Thank you for watching" and the like for a fan or a knock."""
+    heard = 0
+    for sure in Voice().each(pcm):
+        heard += sure > 0.5
+        if heard >= 3:
+            return True
+    return False
+
+
+def even(pcm):
+    """The recording without hum below the voice, and with a quiet voice brought to the level of a near one."""
+    import numpy as np
+    sound = np.frombuffer(pcm[:len(pcm) // 2 * 2], np.int16).astype(np.float32)
+    if len(sound) < 1600:
+        return pcm
+    bands = np.fft.rfft(sound)
+    bands[:int(80 * len(sound) / 16000)] = 0
+    sound = np.fft.irfft(bands, len(sound))
+    # The loudest hundredth of the sound, so that one knock does not decide.
+    sound *= min(12.0, max(1.0, 12000 / max(1.0, float(np.quantile(np.abs(sound), 0.99)))))
+    return np.clip(sound, -32768, 32767).astype(np.int16).tobytes()
+
+
+def record(cancelled, level, patience=250, early=None, pause=PAUSE, since=None):
+    """The next spoken turn. A noise does not end the wait for it."""
+    frames, voice, until = microphone(640, since), Voice(), time.monotonic() + patience * 0.04
     try:
-        return pcm_turn(frames, cancelled, level, patience)
+        while (left := round((until - time.monotonic()) / 0.04)) > 0:
+            pcm = pcm_turn(frames, voice, cancelled, level, left, early, pause)
+            if not pcm or has_voice(pcm):
+                return pcm
+        return b""
     finally:
         frames.close()
         level(0)
+
+
+class Ahead:
+    """Has a turn written down while the pause at its end still runs. If the person goes on, the result is dropped."""
+
+    def __init__(self, hear):
+        self._hear, self._last, self._asked = hear, None, 0
+
+    def __call__(self, pcm):
+        self._last = None
+        if self._asked >= 2:  # a slow speaker should not use up the free requests
+            return
+        words = Future()
+        self._last = (len(pcm), words)
+
+        def work():
+            try:
+                if has_voice(pcm):
+                    self._asked += 1
+                    words.set_result(self._hear(pcm))
+                else:
+                    words.set_result(None)
+            except BaseException as error:  # raised again where the words are wanted
+                words.set_exception(error)
+        threading.Thread(target=work, name="hear-ahead", daemon=True).start()
+
+    def words(self, pcm):
+        # Only silence may follow what was written down. 1,280 bytes are one frame.
+        if self._last and 0 <= len(pcm) - self._last[0] <= (PAUSE - PAUSE // 2 + 1) * 1280:
+            found = self._last[1].result(timeout=40)
+            if found is not None:
+                return found
+        return self._hear(pcm)
 
 
 # The full model first: on five Tamil samples it got 12% of the letters wrong, and the fast one 19%. Each has its own free quota.
@@ -96,9 +264,16 @@ def transcribe(pcm):
     return text
 
 
+# What Whisper learned from the end of videos and writes when it hears no clear words.
+_VIDEO_END = re.compile(r"amara\.org|thanks? (?:you )?(?:so much |very much )?for (?:watching|listening)|^(?:please )?(?:like,? (?:share,? )?and )?subscribe(?: to (?:my|our|the) channel| now)?[.!]*$|^subtitles? by|"
+                        r"பார்த்ததற்கு நன்றி|பார்த்தமைக்கு நன்றி|சப்ஸ்கிரைப் செய்யுங்கள்", re.I)
+
+
 def _echo(text):
-    """The text without what Whisper adds to a short clip: the example sentences, or the command once more in English."""
-    parts = [part for part in re.split(r"(?<=[.?!])\s+", text.strip()) if part]
+    """The text without what Whisper adds: endings of videos, the example sentences, a sentence twice, or the command once more in English."""
+    parts = [part for part in re.split(r"(?<=[.?!])\s+", text.strip()) if part and not (len(part) <= 90 and _VIDEO_END.search(part))]
+    parts = [part for at, part in enumerate(parts) if part.casefold().rstrip(" .?!") not in {before.casefold().rstrip(" .?!") for before in parts[:at]}]
+    text = " ".join(parts)
     examples = re.split(r"(?<=[.?!])\s+", hearing.EXAMPLE)
     if len(parts) > 1 and all(part in examples for part in parts):
         return ""
@@ -163,7 +338,7 @@ UNFINISHED = re.compile(r"(?:^|\s)(?:a|an|the|and|or|but|to|of|in|on|at|for|from
                         r"(?:\.\.\.|…|,)?$", re.I)
 
 
-def finish(words, cancelled, level):
+def finish(words, cancelled, level, hear=None):
     """The words with what follows, when the first pause came in the middle of a sentence."""
     for _ in range(2):
         if not UNFINISHED.search(words) or cancelled():
@@ -171,7 +346,7 @@ def finish(words, cancelled, level):
         pcm = record(cancelled, level, 75)  # three seconds to go on
         if not pcm or cancelled():
             break
-        words = (words.rstrip(" .…,") + " " + transcribe(pcm)).strip()
+        words = (words.rstrip(" .…,") + " " + (hear or transcribe)(pcm)).strip()
     return words
 
 
